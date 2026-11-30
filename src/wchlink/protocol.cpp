@@ -36,7 +36,9 @@ constexpr uint8_t kDmiChipId = 0x7f;
 constexpr uint8_t kChipFamilyV10x = 0x01;
 constexpr uint8_t kChipFamilyV20x = 0x05;
 constexpr uint8_t kChipFamilyV30x = 0x06;
+constexpr uint8_t kChipFamilyCh58x = 0x07;
 constexpr uint8_t kChipFamilyV003 = 0x09;
+constexpr uint8_t kChipFamilyCh59x = 0x0b;
 constexpr uint8_t kChipFamilyCh643 = 0x0c;
 constexpr uint8_t kChipFamilyX03x = 0x0d;
 constexpr uint8_t kChipFamilyL103 = 0x0e;
@@ -168,10 +170,84 @@ bool classifyChip(uint32_t chipId, uint8_t& family)
         case 0x415:
         case 0x416:
         case 0x417: family = kChipFamilyH41x; return true;
+        // CH58x/CH59x BLE parts. A genuine WCH-LinkE reports CH585 as the CH59x
+        // family (wlink lib.rs), which probe-rs 0.32 knows; the older V4A
+        // CH581-583 keep the CH58x code.
+        case 0x810:
+        case 0x820:
+        case 0x830: family = kChipFamilyCh58x; return true;
+        case 0x840:
+        case 0x910:
+        case 0x920:
+        case 0x930: family = kChipFamilyCh59x; return true;
         case 0x641: family = kChipFamilyCh641; return true;
         case 0x643: family = kChipFamilyCh643; return true;
         default: return false;
     }
+}
+
+// CH5xx parts (CH57x/CH58x/CH59x) leave DMI 0x7f unimplemented (reads 0). Like
+// minichlink, synthesize the identity from the R8_CHIP_ID byte at 0x40001041,
+// read through the program buffer with x8 as scratch. x8 is saved first and
+// restored on every path, because the hart may be halted inside live firmware.
+constexpr uint8_t kDmData0 = 0x04;
+constexpr uint8_t kDmAbstractCs = 0x16;
+constexpr uint8_t kDmCommand = 0x17;
+constexpr uint8_t kDmAbstractAuto = 0x18;
+constexpr uint8_t kDmProgBuf0 = 0x20;
+constexpr uint8_t kDmProgBuf1 = 0x21;
+constexpr uint32_t kAbstractCsBusy = 1u << 12;
+constexpr uint32_t kAbstractCsCmdErr = 7u << 8;
+constexpr uint32_t kCmdReadX8 = 0x00221008;      // x8 -> DATA0
+constexpr uint32_t kCmdWriteX8 = 0x00231008;     // DATA0 -> x8
+constexpr uint32_t kCmdWriteX8Exec = 0x00271008; // DATA0 -> x8, then progbuf
+constexpr uint32_t kInsnLbuX8 = 0x00044403;      // lbu x8, 0(x8)
+constexpr uint32_t kInsnEbreak = 0x00100073;
+constexpr uint32_t kCh5xxChipIdAddr = 0x40001041;
+constexpr int kAbstractPollLimit = 32;
+
+// Runs one abstract command and waits for it; false on wire error, timeout or cmderr.
+bool runAbstract(IDmi& port, uint32_t command)
+{
+    if (port.writeDmi(kDmCommand, command) != DmiStatus::Ok) return false;
+    for (int i = 0; i < kAbstractPollLimit; ++i)
+    {
+        uint32_t cs = 0;
+        if (port.readDmi(kDmAbstractCs, cs) != DmiStatus::Ok) return false;
+        if (cs & kAbstractCsBusy) continue;
+        return (cs & kAbstractCsCmdErr) == 0;
+    }
+    return false;
+}
+
+bool readCh5xxChipId(IDmi& port, uint32_t& chipId)
+{
+    port.writeDmi(kDmAbstractCs, kAbstractCsCmdErr); // clear stale cmderr
+    port.writeDmi(kDmAbstractAuto, 0);
+
+    uint32_t savedX8 = 0;
+    if (!runAbstract(port, kCmdReadX8) ||
+        port.readDmi(kDmData0, savedX8) != DmiStatus::Ok)
+        return false; // x8 untouched
+
+    uint32_t rawByte = 0;
+    const bool ok =
+        port.writeDmi(kDmProgBuf0, kInsnLbuX8) == DmiStatus::Ok &&
+        port.writeDmi(kDmProgBuf1, kInsnEbreak) == DmiStatus::Ok &&
+        port.writeDmi(kDmData0, kCh5xxChipIdAddr) == DmiStatus::Ok &&
+        runAbstract(port, kCmdWriteX8Exec) &&
+        runAbstract(port, kCmdReadX8) &&
+        port.readDmi(kDmData0, rawByte) == DmiStatus::Ok;
+
+    // Always restore x8, after clearing any cmderr that would block the command.
+    port.writeDmi(kDmAbstractCs, kAbstractCsCmdErr);
+    const bool restored =
+        port.writeDmi(kDmData0, savedX8) == DmiStatus::Ok &&
+        runAbstract(port, kCmdWriteX8);
+
+    if (!ok || !restored || (rawByte & 0xffu) == 0) return false;
+    chipId = (rawByte & 0xffu) << 24;
+    return true;
 }
 
 // Connect/detect reply: family followed by the four-byte chip ID read from the
@@ -290,9 +366,11 @@ Result Core::processPacket(IDmi& port, const uint8_t* rx, size_t rxLength,
                     connected_ = port.connect();
                     uint32_t chipId = 0;
                     uint8_t family = 0;
-                    if (!connected_ ||
-                        port.readDmi(kDmiChipId, chipId) != DmiStatus::Ok ||
-                        !classifyChip(chipId, family))
+                    bool identified = connected_ &&
+                        port.readDmi(kDmiChipId, chipId) == DmiStatus::Ok;
+                    if (identified && chipId == 0)
+                        identified = readCh5xxChipId(port, chipId);
+                    if (!identified || !classifyChip(chipId, family))
                     {
                         if (connected_) port.disconnect();
                         connected_ = false;
