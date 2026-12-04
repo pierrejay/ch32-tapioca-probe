@@ -63,6 +63,18 @@ changing the power-switch state and always sends the mandatory non-empty reply.
   byte covers the five payload bytes. The firmware reads the target's WCH-specific
   DMI register `0x7f`, maps it to the WCH family code, and returns the actual ID;
   probe-rs uses both fields for target detection.
+- CH5xx BLE parts (CH57x/CH58x/CH59x) leave DMI `0x7f` unimplemented: it reads
+  `0`. In that case the firmware follows minichlink (`minichlink.c`, the
+  `sevenf_id == 0` path) and reads the one-byte `R8_CHIP_ID` at `0x40001041`
+  through the program buffer: clear `abstractcs.cmderr` and `abstractauto`, save
+  `x8` (`command = 0x00221008`, read `data0`), load `progbuf0 = lbu x8, 0(x8)`
+  (`0x00044403`) and `progbuf1 = ebreak`, write the address to `data0`, run
+  `0x00271008` (transfer to `x8` + postexec), read `x8` back, then **always**
+  restore the saved `x8` (`0x00231008`), even after a `cmderr`, because the hart
+  may be halted inside live firmware. The reported ID is `byte << 24`
+  (`0x93000000` on CH585). CH581–583 report family `0x07`; CH584/585/591/592
+  report `0x0b`, the code a genuine WCH-LinkE returns for CH585 and one probe-rs
+  0.32 knows.
 - if the target is absent, unreadable, or unsupported, the firmware returns the
   WCH error frame `81 55 01 01` and releases the wire session.
 

@@ -79,9 +79,118 @@ public:
     uint32_t lastWriteValue = 0;
 };
 
+// Minimal QingKe debug-module model for CH5xx parts: DMI 0x7f reads 0, the chip
+// ID byte lives at 0x40001041 and is only reachable through the program buffer.
+class Ch5xxFakeDmiPort final : public WchLink::IDmi
+{
+public:
+    bool connect() override { return true; }
+
+    DmiStatus readDmi(uint8_t address, uint32_t& value) override
+    {
+        switch (address)
+        {
+            case 0x7f: value = 0; break;
+            case 0x04: value = data0; break;
+            case 0x16: value = cmderr << 8; break;
+            default: value = 0; break;
+        }
+        return DmiStatus::Ok;
+    }
+
+    DmiStatus writeDmi(uint8_t address, uint32_t value) override
+    {
+        switch (address)
+        {
+            case 0x04: data0 = value; break;
+            case 0x16: if (value & (7u << 8)) cmderr = 0; break; // W1C
+            case 0x20: progbuf0 = value; break;
+            case 0x21: progbuf1 = value; break;
+            case 0x17: command(value); break;
+            default: break;
+        }
+        return DmiStatus::Ok;
+    }
+
+    bool getDiagnostics(WchLink::DmiDiagnostics&) const override { return false; }
+    void clearDiagnostics() override {}
+    void disconnect() override { ++disconnectCalls; }
+
+    uint32_t x8 = 0x2000abcd; // live firmware's s0
+    uint32_t data0 = 0;
+    uint32_t cmderr = 0;
+    uint32_t progbuf0 = 0, progbuf1 = 0;
+    uint8_t chipIdByte = 0x93; // CH585
+    bool failExec = false;
+    int execCalls = 0, disconnectCalls = 0;
+
+private:
+    void command(uint32_t cmd)
+    {
+        if (cmderr != 0) return; // commands are ignored until cmderr is cleared
+        if (cmd == 0x00221008) { data0 = x8; return; }
+        if (cmd == 0x00231008) { x8 = data0; return; }
+        if (cmd == 0x00271008)
+        {
+            x8 = data0;
+            ++execCalls;
+            if (failExec || progbuf0 != 0x00044403 || progbuf1 != 0x00100073)
+            {
+                cmderr = 3; // exception
+                return;
+            }
+            x8 = (x8 == 0x40001041) ? chipIdByte : 0;
+            return;
+        }
+        cmderr = 2; // unsupported
+    }
+};
+
 int main()
 {
     uint8_t tx[64];
+
+    // ---- CH5xx: DMI 0x7f reads 0, identity comes from R8_CHIP_ID ---------------
+    {
+        Ch5xxFakeDmiPort port;
+        WchLink::Core core;
+        core.init();
+        const auto r = core.processPacket(port, F::kConnectReq, sizeof(F::kConnectReq), tx, sizeof(tx));
+        assert(r.status == WchLink::Status::Ok);
+        assert(r.responseLength == 8);
+        assert(tx[3] == 0x0b); // CH59x family code, as a genuine WCH-LinkE reports CH585
+        assert(tx[4] == 0x93 && tx[5] == 0 && tx[6] == 0 && tx[7] == 0);
+        assert(port.execCalls == 1);
+        assert(port.x8 == 0x2000abcd); // s0 of the halted firmware preserved
+        assert(core.connected());
+    }
+
+    // ---- CH582 identity byte maps to the CH58x family --------------------------
+    {
+        Ch5xxFakeDmiPort port;
+        port.chipIdByte = 0x82;
+        WchLink::Core core;
+        core.init();
+        const auto r = core.processPacket(port, F::kConnectReq, sizeof(F::kConnectReq), tx, sizeof(tx));
+        assert(r.status == WchLink::Status::Ok);
+        assert(tx[3] == 0x07 && tx[4] == 0x82);
+        assert(port.x8 == 0x2000abcd);
+    }
+
+    // ---- CH5xx progbuf exception: connect fails, x8 still restored -------------
+    {
+        Ch5xxFakeDmiPort port;
+        port.failExec = true;
+        WchLink::Core core;
+        core.init();
+        const auto r = core.processPacket(port, F::kConnectReq, sizeof(F::kConnectReq), tx, sizeof(tx));
+        assert(r.status == WchLink::Status::TargetUnavailable);
+        assert(memcmp(tx, F::kConnectErrorReply, r.responseLength) == 0);
+        assert(port.x8 == 0x2000abcd);
+        assert(port.cmderr == 0);
+        assert(port.disconnectCalls == 1);
+        assert(!core.connected());
+    }
 
     // ---- invalid buffers: no out-of-bounds write -------------------------------
     {
