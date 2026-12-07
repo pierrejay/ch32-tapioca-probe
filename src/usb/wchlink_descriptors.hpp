@@ -54,26 +54,34 @@ constexpr uint8_t deviceWithUart[] =
 
 constexpr uint8_t configuration[] =
 {
-    // Single vendor interface: one bulk OUT + one bulk IN endpoint.
-    0x09, 0x02, 0x20, 0x00, 0x01, 0x01, 0x00, 0x80, kMaxPower,
-    // Interface 0: vendor-specific, 2 endpoints.
-    0x09, 0x04, 0x00, 0x00, 0x02, 0xFF, 0x00, 0x00, 0x00,
-    // EP1 OUT: host -> probe, bulk, 64.
+    // Single vendor interface: EP1 command/reply + EP2 bulk data (WCH-LinkE).
+    0x09, 0x02, 0x2E, 0x00, 0x01, 0x01, 0x00, 0x80, kMaxPower,
+    // Interface 0: vendor-specific, 4 endpoints.
+    0x09, 0x04, 0x00, 0x00, 0x04, 0xFF, 0x00, 0x00, 0x00,
+    // EP1 OUT: host -> probe commands, bulk, 64.
     0x07, 0x05, 0x01, 0x02, 0x40, 0x00, 0x00,
-    // EP1 IN: probe -> host, bulk, 64.
+    // EP1 IN: probe -> host replies, bulk, 64.
     0x07, 0x05, 0x81, 0x02, 0x40, 0x00, 0x00,
+    // EP2 OUT: host -> probe bulk data (flash_op + firmware), bulk, 64.
+    0x07, 0x05, 0x02, 0x02, 0x40, 0x00, 0x00,
+    // EP2 IN: probe -> host bulk data (program ACK + memory read), bulk, 64.
+    0x07, 0x05, 0x82, 0x02, 0x40, 0x00, 0x00,
 };
 
 constexpr uint8_t configurationWithUart[] =
 {
     // WCH-Link vendor interface plus a CDC ACM UART function.
-    0x09, 0x02, 0x62, 0x00, 0x03, 0x01, 0x00, 0x80, kMaxPower,
-    // Interface 0: vendor-specific, 2 endpoints.
-    0x09, 0x04, 0x00, 0x00, 0x02, 0xFF, 0x00, 0x00, 0x00,
-    // EP1 OUT: host -> probe, bulk, 64.
+    0x09, 0x02, 0x70, 0x00, 0x03, 0x01, 0x00, 0x80, kMaxPower,
+    // Interface 0: vendor-specific, 4 endpoints.
+    0x09, 0x04, 0x00, 0x00, 0x04, 0xFF, 0x00, 0x00, 0x00,
+    // EP1 OUT: host -> probe commands, bulk, 64.
     0x07, 0x05, 0x01, 0x02, 0x40, 0x00, 0x00,
-    // EP1 IN: probe -> host, bulk, 64.
+    // EP1 IN: probe -> host replies, bulk, 64.
     0x07, 0x05, 0x81, 0x02, 0x40, 0x00, 0x00,
+    // EP2 OUT: host -> probe bulk data (flash_op + firmware), bulk, 64.
+    0x07, 0x05, 0x02, 0x02, 0x40, 0x00, 0x00,
+    // EP2 IN: probe -> host bulk data (program ACK + memory read), bulk, 64.
+    0x07, 0x05, 0x82, 0x02, 0x40, 0x00, 0x00,
 
     // CDC ACM UART bridge (interfaces 1 and 2).
     0x08, 0x0B, kCdcControlInterface, 0x02, 0x02, 0x02, 0x01, 0x00,
@@ -108,8 +116,8 @@ constexpr uint8_t product[] =
 
 static_assert(sizeof(device) == 18, "invalid USB device descriptor length");
 static_assert(sizeof(deviceWithUart) == 18, "invalid composite USB device descriptor length");
-static_assert(sizeof(configuration) == 32, "invalid USB configuration length");
-static_assert(sizeof(configurationWithUart) == 98, "invalid UART USB configuration length");
+static_assert(sizeof(configuration) == 46, "invalid USB configuration length");
+static_assert(sizeof(configurationWithUart) == 112, "invalid UART USB configuration length");
 static_assert(sizeof(manufacturer) == manufacturer[0], "invalid manufacturer string length");
 static_assert(sizeof(product) == product[0], "invalid product string length");
 

@@ -15,6 +15,7 @@ extern "C" {
 #define UEP_OUT 0x00
 #define UEP0    0x00
 #define UEP1    0x01
+#define UEP2    0x02
 #ifdef UART_BRIDGE
 #define UEP5    0x05
 #define UEP6    0x06
@@ -64,6 +65,8 @@ constexpr uint8_t CDC_SET_CONTROL_LINE_STATE = 0x22;
 
 constexpr uint8_t USBFS_UEP1_RX_EN = RB_UEP1_RX_EN;
 constexpr uint8_t USBFS_UEP1_TX_EN = RB_UEP1_TX_EN;
+constexpr uint8_t USBFS_UEP2_RX_EN = RB_UEP2_RX_EN;
+constexpr uint8_t USBFS_UEP2_TX_EN = RB_UEP2_TX_EN;
 #ifdef UART_BRIDGE
 // CH32X035 R8_UEP567_MOD bit layout (it differs from other WCH USBFS IPs).
 constexpr uint8_t USBFS_UEP5_TX_EN = 1u << 0;
@@ -87,13 +90,14 @@ UsbWchLink* UsbWchLink::self_ = nullptr;
 
 void UsbWchLink::endpointInit()
 {
-    // EP1 bidirectional: enable both RX (OUT) and TX (IN) on endpoint 1.
+    // EP1 (commands) and EP2 (bulk data) are both bidirectional single-buffer.
     USBFSD->UEP4_1_MOD = USBFS_UEP1_RX_EN | USBFS_UEP1_TX_EN;
-    USBFSD->UEP2_3_MOD = 0;
+    USBFSD->UEP2_3_MOD = USBFS_UEP2_RX_EN | USBFS_UEP2_TX_EN;
     USBFSD->UEP567_MOD = 0;
 
     USBFSD->UEP0_DMA = (uint32_t)ep0_;
     USBFSD->UEP1_DMA = (uint32_t)ep1_;
+    USBFSD->UEP2_DMA = (uint32_t)ep2_;
 #ifdef UART_BRIDGE
     if (uart_)
     {
@@ -107,6 +111,7 @@ void UsbWchLink::endpointInit()
 
     USBFSD->UEP0_CTRL_H = USBFS_UEP_R_RES_ACK | USBFS_UEP_T_RES_NAK;
     resetEp1(true, true);
+    resetEp2(true, true);
 #ifdef UART_BRIDGE
     if (uart_) resetCdcEndpoints(true, true);
 #endif
@@ -165,6 +170,10 @@ void UsbWchLink::releaseControlOutBarrier()
         USBFSD->UEP1_CTRL_H =
             (USBFSD->UEP1_CTRL_H & ~USBFS_UEP_T_RES_MASK) |
             USBFS_UEP_T_RES_ACK;
+    if (ep2TxBusy_)
+        USBFSD->UEP2_CTRL_H =
+            (USBFSD->UEP2_CTRL_H & ~USBFS_UEP_T_RES_MASK) |
+            USBFS_UEP_T_RES_ACK;
     if (cdcInBusy_)
         USBFSD->UEP7_CTRL_H =
             (USBFSD->UEP7_CTRL_H & ~USBFS_UEP_T_RES_MASK) |
@@ -190,6 +199,21 @@ void UsbWchLink::resetEp1(bool resetOutToggle, bool resetInToggle)
     packetTaken_ = false;
     txBusy_ = false;
     txStartedMs_ = 0;
+}
+
+void UsbWchLink::resetEp2(bool resetOutToggle, bool resetInToggle)
+{
+    uint16_t toggles = USBFSD->UEP2_CTRL_H &
+                       (USBFS_UEP_R_TOG | USBFS_UEP_T_TOG);
+    if (resetOutToggle) toggles &= (uint16_t)~USBFS_UEP_R_TOG;
+    if (resetInToggle) toggles &= (uint16_t)~USBFS_UEP_T_TOG;
+
+    USBFSD->UEP2_TX_LEN = 0;
+    USBFSD->UEP2_CTRL_H = toggles | USBFS_UEP_R_RES_ACK | USBFS_UEP_T_RES_NAK;
+    ep2PendingLength_ = 0;
+    ep2PacketPending_ = false;
+    ep2TxBusy_ = false;
+    ep2TxStartedMs_ = 0;
 }
 
 void UsbWchLink::init(UartBridge* uart)
@@ -305,13 +329,17 @@ bool UsbWchLink::takeSessionReset()
 {
     bool pending;
     ScopedIrqMask usbIrq(USBFS_IRQn);
-    const bool replyTimedOut = txBusy_ &&
-        (uint32_t)(Time::millis() - txStartedMs_) >= kAbandonedReplyTimeoutMs;
+    const bool replyTimedOut =
+        (txBusy_ &&
+         (uint32_t)(Time::millis() - txStartedMs_) >= kAbandonedReplyTimeoutMs) ||
+        (ep2TxBusy_ &&
+         (uint32_t)(Time::millis() - ep2TxStartedMs_) >= kAbandonedReplyTimeoutMs);
     pending = sessionResetPending_ || replyTimedOut;
     sessionResetPending_ = false;
     if (pending)
     {
         resetEp1(false, false);
+        resetEp2(false, false);
     }
     return pending;
 }
@@ -340,6 +368,45 @@ bool UsbWchLink::finish(const uint8_t* response, size_t length)
                                   USBFS_UEP_T_RES_ACK;
         txBusy_ = true;
         txStartedMs_ = Time::millis();
+        accepted = true;
+    }
+    return accepted;
+}
+
+bool UsbWchLink::takeNextDataPacket(uint8_t* destination, size_t& length)
+{
+    bool available = false;
+    ScopedIrqMask usbIrq(USBFS_IRQn);
+    if (ep2PacketPending_)
+    {
+        length = ep2PendingLength_;
+        memcpy(destination, ep2_, length);
+        ep2PacketPending_ = false;
+        ep2PendingLength_ = 0;
+        USBFSD->UEP2_CTRL_H = (USBFSD->UEP2_CTRL_H & ~USBFS_UEP_R_RES_MASK) |
+                              USBFS_UEP_R_RES_ACK;
+        available = true;
+    }
+    return available;
+}
+
+bool UsbWchLink::sendDataPacket(const uint8_t* data, size_t length)
+{
+    if (length == 0 || length > kPacketSize) return false;
+
+    bool accepted = false;
+    ScopedIrqMask usbIrq(USBFS_IRQn);
+    if (!ep2TxBusy_)
+    {
+        memcpy(ep2_ + kEp2TxOffset, data, length);
+        USBFSD->UEP2_TX_LEN = (uint16_t)length;
+#ifdef UART_BRIDGE
+        if (!controlOutStatusPending_)
+#endif
+            USBFSD->UEP2_CTRL_H = (USBFSD->UEP2_CTRL_H & ~USBFS_UEP_T_RES_MASK) |
+                                  USBFS_UEP_T_RES_ACK;
+        ep2TxBusy_ = true;
+        ep2TxStartedMs_ = Time::millis();
         accepted = true;
     }
     return accepted;
@@ -512,6 +579,7 @@ void UsbWchLink::handleSetup()
                 deviceConfiguration_ = (uint8_t)setupValue_;
                 configured_ = deviceConfiguration_ != 0;
                 resetEp1(true, true);
+                resetEp2(true, true);
 #ifdef UART_BRIDGE
                 if (uart_)
                 {
@@ -538,6 +606,7 @@ void UsbWchLink::handleSetup()
                 if (setupIndex_ == 0)
                 {
                     resetEp1(true, true);
+                    resetEp2(true, true);
                     sessionResetPending_ = true;
                 }
 #ifdef UART_BRIDGE
@@ -571,6 +640,14 @@ void UsbWchLink::handleSetup()
                             break;
                         case (UEP_IN | UEP1):
                             resetEp1(false, true);
+                            sessionResetPending_ = true;
+                            break;
+                        case (UEP_OUT | UEP2):
+                            resetEp2(true, false);
+                            sessionResetPending_ = true;
+                            break;
+                        case (UEP_IN | UEP2):
+                            resetEp2(false, true);
                             sessionResetPending_ = true;
                             break;
 #ifdef UART_BRIDGE
@@ -655,6 +732,8 @@ void UsbWchLink::handleEp0Out()
     controlOutStatusPending_ = true;
     USBFSD->UEP1_CTRL_H = (USBFSD->UEP1_CTRL_H & ~USBFS_UEP_T_RES_MASK) |
                           USBFS_UEP_T_RES_NAK;
+    USBFSD->UEP2_CTRL_H = (USBFSD->UEP2_CTRL_H & ~USBFS_UEP_T_RES_MASK) |
+                          USBFS_UEP_T_RES_NAK;
     USBFSD->UEP7_CTRL_H = (USBFSD->UEP7_CTRL_H & ~USBFS_UEP_T_RES_MASK) |
                           USBFS_UEP_T_RES_NAK;
     USBFSD->UEP0_TX_LEN = 0;
@@ -731,6 +810,14 @@ void UsbWchLink::onIrq()
                     txStartedMs_ = 0;
                     armOut();
                 }
+                else if ((status & USBFS_UIS_ENDP_MASK) == UEP2)
+                {
+                    USBFSD->UEP2_CTRL_H ^= USBFS_UEP_T_TOG;
+                    USBFSD->UEP2_CTRL_H = (USBFSD->UEP2_CTRL_H & ~USBFS_UEP_T_RES_MASK) |
+                                          USBFS_UEP_T_RES_NAK;
+                    ep2TxBusy_ = false;
+                    ep2TxStartedMs_ = 0;
+                }
 #ifdef UART_BRIDGE
                 else if (uart_ && (status & USBFS_UIS_ENDP_MASK) == UEP7)
                 {
@@ -765,6 +852,16 @@ void UsbWchLink::onIrq()
                     pendingLength_ = (uint8_t)USBFSD->RX_LEN;
                     packetPending_ = true;
                     packetTaken_ = false;
+                }
+                else if ((status & USBFS_UIS_ENDP_MASK) == UEP2 &&
+                         (status & USBFS_UIS_TOG_OK))
+                {
+                    // NAK further OUT until main copies ep2_[0..63].
+                    USBFSD->UEP2_CTRL_H ^= USBFS_UEP_R_TOG;
+                    USBFSD->UEP2_CTRL_H = (USBFSD->UEP2_CTRL_H & ~USBFS_UEP_R_RES_MASK) |
+                                          USBFS_UEP_R_RES_NAK;
+                    ep2PendingLength_ = (uint8_t)USBFSD->RX_LEN;
+                    ep2PacketPending_ = true;
                 }
 #ifdef UART_BRIDGE
                 else if (uart_ && (status & USBFS_UIS_ENDP_MASK) == UEP6 &&

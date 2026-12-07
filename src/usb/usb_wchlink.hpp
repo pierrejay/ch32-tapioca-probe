@@ -39,12 +39,22 @@ public:
     // length must be >= 1 (the decoder guarantees a non-empty reply).
     bool finish(const uint8_t* response, size_t length);
 
+    // Copies the pending EP2 OUT bulk-data packet and immediately re-arms EP2
+    // OUT so the next packet can land via USB DMA while the current one streams
+    // over PIOC.
+    bool takeNextDataPacket(uint8_t* destination, size_t& length);
+
+    // Queues one 1..64 byte packet on EP2 IN (fast-program ACK or memory dump).
+    bool sendDataPacket(const uint8_t* data, size_t length);
+    bool dataTxBusy() const { return ep2TxBusy_; }
+
     void onIrq();
     static void handleIrq() { if (self_) self_->onIrq(); }
 
 private:
     void endpointInit();
     void resetEp1(bool resetOutToggle, bool resetInToggle);
+    void resetEp2(bool resetOutToggle, bool resetInToggle);
 #ifdef UART_BRIDGE
     void resetCdcEndpoints(bool resetOutToggle, bool resetInToggle);
     // Called only from USBFS_IRQHandler, which serializes CDC endpoint state.
@@ -65,6 +75,9 @@ private:
     // [64..127] (ch32x035_usb.h endpoint-mode table). TX must be written at +64.
     alignas(4) uint8_t ep1_[kPacketSize * 2];
     static constexpr size_t kEp1TxOffset = kPacketSize;
+    // EP2 bidirectional buffer (same 128-byte single-buffer layout as EP1).
+    alignas(4) uint8_t ep2_[kPacketSize * 2];
+    static constexpr size_t kEp2TxOffset = kPacketSize;
 #ifdef UART_BRIDGE
     alignas(4) uint8_t ep5Notify_[8];
     alignas(4) uint8_t ep6Out_[kPacketSize];
@@ -84,6 +97,10 @@ private:
     volatile bool packetTaken_ = false;
     volatile bool txBusy_ = false;
     volatile uint32_t txStartedMs_ = 0;
+    volatile uint8_t ep2PendingLength_ = 0;
+    volatile bool ep2PacketPending_ = false;
+    volatile bool ep2TxBusy_ = false;
+    volatile uint32_t ep2TxStartedMs_ = 0;
     volatile bool sessionResetPending_ = false;
 #ifdef UART_BRIDGE
     volatile uint8_t cdcOutPendingLength_ = 0;

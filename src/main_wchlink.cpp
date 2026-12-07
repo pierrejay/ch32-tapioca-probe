@@ -100,7 +100,44 @@ int main(void)
 
         if (g_usb.takeSessionReset()) g_core.reset(g_port);
 
+        // Always drain EP2 OUT before EP1 OUT so the final bytes of a flash_op
+        // upload land in target RAM before CommitFlashOP (81 02 01 07) runs.
         size_t rxLength = 0;
+        if (g_usb.takeNextDataPacket(rx, rxLength))
+        {
+            const size_t ep2ReplyLen =
+                g_core.processDataPacket(g_port, rx, rxLength, tx, sizeof(tx));
+            ActivityLed::notify();
+            if (ep2ReplyLen > 0)
+            {
+                while (!g_usb.sendDataPacket(tx, ep2ReplyLen))
+                {
+                    ActivityLed::tick();
+#ifdef UART_BRIDGE
+                    g_usb.pollCdc();
+#endif
+                    if (g_usb.takeSessionReset())
+                    {
+                        g_core.reset(g_port);
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+
+        if (!g_usb.dataTxBusy())
+        {
+            const size_t ep2ReplyLen =
+                g_core.nextDataReply(g_port, tx, sizeof(tx));
+            if (ep2ReplyLen > 0)
+            {
+                g_usb.sendDataPacket(tx, ep2ReplyLen);
+                ActivityLed::notify();
+                continue;
+            }
+        }
+
         if (!g_usb.takeNextPacket(rx, rxLength)) continue;
 
         const WchLink::Result result =

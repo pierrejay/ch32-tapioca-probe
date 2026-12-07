@@ -1,5 +1,7 @@
 #include "protocol.hpp"
 
+#include "riscv_debug.hpp"
+
 namespace WchLink
 {
 namespace
@@ -10,16 +12,45 @@ constexpr uint8_t kCmdPrefix = 0x81;   // host -> probe
 constexpr uint8_t kReplyPrefix = 0x82; // probe -> host
 
 // Command families (rx[1]).
-constexpr uint8_t kFamilyDmi = 0x08;   // 81 08 06 <reg> <d3..d0> <op>
-constexpr uint8_t kFamilySpeed = 0x0c; // 81 0c 02 <family> <speed>
+constexpr uint8_t kFamilyWriteRegion = 0x01; // 81 01 08 <addr:be> <len:be>
+constexpr uint8_t kFamilyProgram = 0x02;     // 81 02 01 <op>
+constexpr uint8_t kFamilyReadRegion = 0x03;  // 81 03 08 <addr:be> <len:be>
+constexpr uint8_t kFamilyConfig = 0x06;      // 81 06 ... (flash protect checks)
+constexpr uint8_t kFamilyDmi = 0x08;         // 81 08 06 <reg> <d3..d0> <op>
+constexpr uint8_t kFamilyReset = 0x0b;       // 81 0b 01 <mode>
+constexpr uint8_t kFamilySpeed = 0x0c;       // 81 0c 02 <family> <speed>
 constexpr uint8_t kFamilyControl = 0x0d;
-constexpr uint8_t kFamilyReset = 0x0b; // 81 0b 01 01 (seen in the reset dance)
+constexpr uint8_t kFamilyChipInfo = 0x11;    // 81 11 01 <family> (ESIG + UID)
 constexpr uint8_t kFamilyDiagnostics = 0x7f; // Tapioca-private, never sent by WCH hosts.
+
+// Program subcommands (rx[3]) for the 0x02 family.
+constexpr uint8_t kProgEraseFlash = 0x01;
+constexpr uint8_t kProgWriteFlash = 0x02;
+constexpr uint8_t kProgWriteFlashVerify = 0x04;
+constexpr uint8_t kProgWriteFlashOp = 0x05;
+constexpr uint8_t kProgPrepare = 0x06;
+constexpr uint8_t kProgCommitFlashOp = 0x07;
+constexpr uint8_t kProgEnd = 0x08;
+constexpr uint8_t kProgCommitFlashOpV103 = 0x0b;
+constexpr uint8_t kProgReadMemory = 0x0c;
+
+// ConfigChip subcommands (rx[3]) for the 0x06 family.
+constexpr uint8_t kCfgCheckReadProtect = 0x01;
+constexpr uint8_t kCfgCheckWriteProtect = 0x04;
+constexpr uint8_t kFlagReadProtected = 0x01;
+constexpr uint8_t kFlagReadUnprotected = 0x02;
+constexpr uint8_t kFlagWriteUnprotected = 0x00;
+
+// Reset subcommands (rx[3]) for the 0x0b family.
+constexpr uint8_t kResetSoft = 0x01;
+constexpr uint8_t kResetChip = 0x02;
+constexpr uint8_t kResetNormal = 0x03;
 
 // Control subcommands (rx[3]) for the 0x0d family.
 constexpr uint8_t kCtrlIdentify = 0x01;
 constexpr uint8_t kCtrlConnect = 0x02;
 constexpr uint8_t kCtrlHold = 0x03;
+constexpr uint8_t kCtrlGetRomRamSplit = 0x04;
 constexpr uint8_t kCtrlPower3v3On = 0x09;
 constexpr uint8_t kCtrlPower3v3Off = 0x0a;
 constexpr uint8_t kCtrlResetLow = 0x13;
@@ -43,6 +74,7 @@ constexpr uint8_t kChipFamilyCh643 = 0x0c;
 constexpr uint8_t kChipFamilyX03x = 0x0d;
 constexpr uint8_t kChipFamilyL103 = 0x0e;
 constexpr uint8_t kChipFamilyCh641 = 0x49;
+constexpr uint8_t kChipFamilyCh585 = 0x4b;
 constexpr uint8_t kChipFamilyV00x = 0x4e;
 constexpr uint8_t kChipFamilyV317 = 0x86;
 constexpr uint8_t kChipFamilyH41x = 0xc6;
@@ -59,7 +91,57 @@ constexpr uint8_t kFirmwareMajor = 0x02;
 constexpr uint8_t kFirmwareMinor = 0x08;
 
 constexpr uint8_t kDmiReplyLen = 9;
+constexpr size_t kChipInfoReplyLen = 20;
 constexpr size_t kDiagnosticsReplyLen = 43;
+
+// Standard WCH FPEC / ESIG addresses (CH32V103/V20x/V30x/X035/V003/L103/V317).
+constexpr uint32_t kFlashObrAddr = 0x4002201cu;
+constexpr uint32_t kFlashObrRdprtBit = 1u << 1;
+constexpr uint32_t kEsigFlacapAddr = 0x1ffff7e0u;
+constexpr uint32_t kEsigUid1Addr = 0x1ffff7e8u;
+constexpr uint32_t kEsigUid2Addr = 0x1ffff7ecu;
+constexpr uint32_t kEsigUid3Addr = 0x1ffff7f0u;
+
+// WCH flash_op bitmask flags passed in a0 (verified by disassembly of
+// CH32V003, CH32V307, CH643 and CH583 blobs from ch32-rs/wlink).
+constexpr uint32_t kFlashOpUnlock = 0x01u;
+constexpr uint32_t kFlashOpMassErase = 0x02u;
+constexpr uint32_t kFlashOpPageErase = 0x04u;
+constexpr uint32_t kFlashOpProgram = 0x08u;
+constexpr uint32_t kFlashOpVerify = 0x10u;
+
+struct RamProfile
+{
+    uint32_t codeAddr;
+    uint32_t dataAddr;
+    uint32_t checksumAddr;
+    uint32_t stackPointer;
+    uint32_t writePackSize;
+    uint32_t pageSize;
+};
+
+RamProfile ramProfileForFamily(uint8_t family)
+{
+    switch (family)
+    {
+        case kChipFamilyV003:
+        case kChipFamilyCh641:
+        case kChipFamilyV00x:
+            return {0x20000000u, 0x20000200u, 0x20000610u, 0x200007fcu, 1024u, 64u};
+
+        case kChipFamilyCh58x:
+        case kChipFamilyCh59x:
+        case kChipFamilyCh585:
+            return {0x20004000u, 0x20005000u, 0x20006010u, 0x20006400u, 4096u, 256u};
+
+        case kChipFamilyH41x:
+            return {0x20100000u, 0x20101000u, 0x20102010u, 0x20102400u, 4096u, 256u};
+
+        default:
+            // CH32V103 / V20x / V30x / X035 / CH643 / L103 / V317 / V205
+            return {0x20000000u, 0x20001000u, 0x20002010u, 0x20002400u, 4096u, 256u};
+    }
+}
 
 uint8_t statusByte(DmiStatus status)
 {
@@ -71,15 +153,20 @@ uint8_t statusByte(DmiStatus status)
     }
 }
 
-// Minimal non-empty acknowledgement for commands whose reply the host ignores.
-// Preserves the "never stall EP1" invariant without inventing WCH payload bytes.
-Result ack(uint8_t* tx, uint8_t family, Status status)
+Result replyByte(uint8_t* tx, uint8_t family, uint8_t value, Status status)
 {
     tx[0] = kReplyPrefix;
     tx[1] = family;
     tx[2] = 0x01;
-    tx[3] = kStatusOk;
+    tx[3] = value;
     return {4, status};
+}
+
+// Minimal non-empty acknowledgement for commands whose reply the host ignores.
+// Preserves the "never stall EP1" invariant without inventing WCH payload bytes.
+Result ack(uint8_t* tx, uint8_t family, Status status)
+{
+    return replyByte(tx, family, kStatusOk, status);
 }
 
 void writeDmiReply(uint8_t* tx, uint8_t reg, uint32_t data, uint8_t status)
@@ -95,7 +182,23 @@ void writeDmiReply(uint8_t* tx, uint8_t reg, uint32_t data, uint8_t status)
     tx[8] = status;
 }
 
-void writeU32(uint8_t* out, uint32_t value)
+uint32_t readU32Be(const uint8_t* in)
+{
+    return (static_cast<uint32_t>(in[0]) << 24) |
+           (static_cast<uint32_t>(in[1]) << 16) |
+           (static_cast<uint32_t>(in[2]) << 8) |
+           static_cast<uint32_t>(in[3]);
+}
+
+uint32_t readU32Le(const uint8_t* in)
+{
+    return static_cast<uint32_t>(in[0]) |
+           (static_cast<uint32_t>(in[1]) << 8) |
+           (static_cast<uint32_t>(in[2]) << 16) |
+           (static_cast<uint32_t>(in[3]) << 24);
+}
+
+void writeU32Be(uint8_t* out, uint32_t value)
 {
     out[0] = static_cast<uint8_t>(value >> 24);
     out[1] = static_cast<uint8_t>(value >> 16);
@@ -124,12 +227,12 @@ Result buildDiagnostics(IDmi& port, uint8_t* tx)
     tx[13] = diagnostics.rawLength;
     for (size_t i = 0; i < sizeof(diagnostics.raw); ++i)
         tx[14 + i] = diagnostics.raw[i];
-    writeU32(tx + 19, diagnostics.data);
-    writeU32(tx + 23, diagnostics.wireFrames);
-    writeU32(tx + 27, diagnostics.busyReplies);
-    writeU32(tx + 31, diagnostics.targetFaults);
-    writeU32(tx + 35, diagnostics.parityErrors);
-    writeU32(tx + 39, diagnostics.timeouts);
+    writeU32Be(tx + 19, diagnostics.data);
+    writeU32Be(tx + 23, diagnostics.wireFrames);
+    writeU32Be(tx + 27, diagnostics.busyReplies);
+    writeU32Be(tx + 31, diagnostics.targetFaults);
+    writeU32Be(tx + 35, diagnostics.parityErrors);
+    writeU32Be(tx + 39, diagnostics.timeouts);
     return {kDiagnosticsReplyLen, Status::Ok};
 }
 
@@ -206,7 +309,6 @@ constexpr uint32_t kInsnEbreak = 0x00100073;
 constexpr uint32_t kCh5xxChipIdAddr = 0x40001041;
 constexpr int kAbstractPollLimit = 32;
 
-// Runs one abstract command and waits for it; false on wire error, timeout or cmderr.
 bool runAbstract(IDmi& port, uint32_t command)
 {
     if (port.writeDmi(kDmCommand, command) != DmiStatus::Ok) return false;
@@ -250,25 +352,20 @@ bool readCh5xxChipId(IDmi& port, uint32_t& chipId)
     return true;
 }
 
-// Connect/detect reply: family followed by the four-byte chip ID read from the
-// target's WCH-specific DMI register.
 Result buildConnectReply(uint8_t* tx, uint8_t family, uint32_t chipId)
 {
     tx[0] = kReplyPrefix;
     tx[1] = kFamilyControl;
     tx[2] = 0x05;
     tx[3] = family;
-    tx[4] = static_cast<uint8_t>(chipId >> 24);
-    tx[5] = static_cast<uint8_t>(chipId >> 16);
-    tx[6] = static_cast<uint8_t>(chipId >> 8);
-    tx[7] = static_cast<uint8_t>(chipId);
+    writeU32Be(tx + 4, chipId);
     return {8, Status::Ok};
 }
 
 Result buildConnectError(uint8_t* tx)
 {
     // WCH-Link failure framing recognized by minichlink's retry path and by
-    // probe-rs's protocol-error parser.
+    // probe-rs's / wlink's protocol-error parser.
     tx[0] = kCmdPrefix;
     tx[1] = 0x55;
     tx[2] = 0x01;
@@ -276,12 +373,260 @@ Result buildConnectError(uint8_t* tx)
     return {4, Status::TargetUnavailable};
 }
 
+size_t writeFastProgramAck(uint8_t* tx, size_t txCapacity, bool ok)
+{
+    if (tx == nullptr || txCapacity < 4) return 0;
+    tx[0] = 0x41;
+    tx[1] = 0x01;
+    tx[2] = 0x01;
+    tx[3] = ok ? 0x04 : 0x05;
+    return 4;
+}
+
 } // namespace
+
+void Core::init(DutPowerSwitch switchDutOn)
+{
+    switchDutOn_ = switchDutOn;
+    connected_ = false;
+    chipFamily_ = 0;
+    hintFamily_ = 0;
+    chipId_ = 0;
+    bulkMode_ = BulkMode::Idle;
+    flashOpLoaded_ = false;
+    verifyFlash_ = false;
+    seqActive_ = false;
+    bulkError_ = false;
+    writeAddr_ = 0;
+    writeRemaining_ = 0;
+    chunkExpected_ = 0;
+    chunkReceived_ = 0;
+    chunkSum_ = 0;
+    readAddr_ = 0;
+    readRemaining_ = 0;
+    wordFill_ = 0;
+    for (uint8_t& b : wordBuf_) b = 0;
+}
+
+void Core::clearBulkState(IDmi& port)
+{
+    if (seqActive_)
+    {
+        RiscvDebug::endSequentialAccess(port);
+        seqActive_ = false;
+    }
+    bulkMode_ = BulkMode::Idle;
+    verifyFlash_ = false;
+    bulkError_ = false;
+    chunkExpected_ = 0;
+    chunkReceived_ = 0;
+    chunkSum_ = 0;
+    wordFill_ = 0;
+}
 
 void Core::reset(IDmi& port)
 {
+    clearBulkState(port);
+    flashOpLoaded_ = false;
+    chipFamily_ = 0;
+    hintFamily_ = 0;
+    chipId_ = 0;
+    writeAddr_ = 0;
+    writeRemaining_ = 0;
+    readAddr_ = 0;
+    readRemaining_ = 0;
     if (connected_) port.disconnect();
     connected_ = false;
+}
+
+bool Core::streamWord(IDmi& port, uint32_t baseAddr, uint32_t word)
+{
+    if (bulkError_) return false;
+    if (!seqActive_)
+    {
+        if (!RiscvDebug::beginSequentialWrite(port, baseAddr, word))
+        {
+            bulkError_ = true;
+            return false;
+        }
+        seqActive_ = true;
+        return true;
+    }
+    if (!RiscvDebug::writeSequentialWord(port, word))
+    {
+        seqActive_ = false;
+        bulkError_ = true;
+        return false;
+    }
+    return true;
+}
+
+bool Core::flushPartialWord(IDmi& port, uint32_t baseAddr, bool accumulateSum)
+{
+    if (wordFill_ == 0) return !bulkError_;
+    while (wordFill_ < 4) wordBuf_[wordFill_++] = 0xff;
+    const uint32_t word = readU32Le(wordBuf_);
+    wordFill_ = 0;
+    if (accumulateSum) chunkSum_ += word;
+    return streamWord(port, baseAddr, word);
+}
+
+bool Core::runCurrentFlashChunk(IDmi& port)
+{
+    const uint8_t family = chipFamily_ ? chipFamily_ : hintFamily_;
+    const RamProfile profile = ramProfileForFamily(family);
+
+    flushPartialWord(port, profile.dataAddr, true);
+
+    // Pad the trailing partial flash page in target DATA_BUF with 0xFF so
+    // page-rounded fast programming never reads stale bytes from a previous chunk.
+    const uint32_t wordsWritten = (chunkReceived_ + 3u) / 4u;
+    const uint32_t bytesPaddedToPage =
+        ((chunkReceived_ + profile.pageSize - 1u) / profile.pageSize) *
+        profile.pageSize;
+    const uint32_t pageWords = bytesPaddedToPage / 4u;
+    for (uint32_t w = wordsWritten; w < pageWords && !bulkError_; ++w)
+        streamWord(port, profile.dataAddr, 0xffffffffu);
+
+    if (seqActive_)
+    {
+        if (!RiscvDebug::endSequentialAccess(port)) bulkError_ = true;
+        seqActive_ = false;
+    }
+
+    bool ok = !bulkError_;
+    if (ok && verifyFlash_)
+        ok = RiscvDebug::writeWord(port, profile.checksumAddr, chunkSum_);
+
+    if (ok)
+    {
+        uint32_t flags = kFlashOpUnlock | kFlashOpPageErase | kFlashOpProgram;
+        if (verifyFlash_) flags |= kFlashOpVerify;
+        uint32_t resultA0 = 0xffu;
+        ok = RiscvDebug::executeRamFunction(port,
+                                            profile.codeAddr,
+                                            profile.stackPointer,
+                                            flags,
+                                            writeAddr_,
+                                            chunkReceived_,
+                                            resultA0) &&
+             resultA0 == 0u;
+    }
+
+    writeAddr_ += chunkReceived_;
+    writeRemaining_ = (chunkReceived_ <= writeRemaining_)
+                          ? (writeRemaining_ - chunkReceived_)
+                          : 0u;
+    chunkReceived_ = 0;
+    chunkSum_ = 0;
+    wordFill_ = 0;
+    bulkError_ = false;
+
+    if (writeRemaining_ > 0 && ok)
+    {
+        chunkExpected_ = writeRemaining_ < profile.writePackSize
+                             ? writeRemaining_
+                             : profile.writePackSize;
+    }
+    else
+    {
+        chunkExpected_ = 0;
+        bulkMode_ = ok ? BulkMode::FlashReady : BulkMode::Idle;
+    }
+    return ok;
+}
+
+size_t Core::processDataPacket(IDmi& port, const uint8_t* rx, size_t rxLength,
+                               uint8_t* tx, size_t txCapacity)
+{
+    if (rx == nullptr || rxLength == 0) return 0;
+
+    const uint8_t family = chipFamily_ ? chipFamily_ : hintFamily_;
+    const RamProfile profile = ramProfileForFamily(family);
+
+    if (bulkMode_ == BulkMode::ReceiveFlashOp)
+    {
+        for (size_t i = 0; i < rxLength; ++i)
+        {
+            wordBuf_[wordFill_++] = rx[i];
+            if (wordFill_ == 4)
+            {
+                const uint32_t word = readU32Le(wordBuf_);
+                wordFill_ = 0;
+                streamWord(port, profile.codeAddr, word);
+            }
+        }
+        return 0;
+    }
+
+    if (bulkMode_ == BulkMode::WriteFlash)
+    {
+        if (chunkExpected_ == 0)
+            return writeFastProgramAck(tx, txCapacity, false);
+
+        size_t offset = 0;
+        while (offset < rxLength && chunkReceived_ < chunkExpected_)
+        {
+            wordBuf_[wordFill_++] = rx[offset++];
+            ++chunkReceived_;
+            if (wordFill_ == 4)
+            {
+                const uint32_t word = readU32Le(wordBuf_);
+                wordFill_ = 0;
+                chunkSum_ += word;
+                streamWord(port, profile.dataAddr, word);
+            }
+        }
+
+        if (chunkReceived_ >= chunkExpected_)
+        {
+            const bool ok = runCurrentFlashChunk(port);
+            return writeFastProgramAck(tx, txCapacity, ok);
+        }
+        return 0;
+    }
+
+    return 0;
+}
+
+size_t Core::nextDataReply(IDmi& port, uint8_t* tx, size_t txCapacity)
+{
+    if (bulkMode_ != BulkMode::ReadMemory || tx == nullptr || txCapacity < 4)
+        return 0;
+
+    if (readRemaining_ == 0)
+    {
+        clearBulkState(port);
+        return 0;
+    }
+
+    size_t maxBytes = txCapacity > kPacketSize ? kPacketSize : txCapacity;
+    maxBytes &= ~static_cast<size_t>(3u);
+    size_t produced = 0;
+
+    while (produced + 4 <= maxBytes && readRemaining_ >= 4)
+    {
+        const bool last = (readRemaining_ == 4);
+        uint32_t word = 0;
+        if (!RiscvDebug::readSequentialWord(port, word, last))
+        {
+            seqActive_ = false;
+            readRemaining_ = 0;
+            bulkMode_ = BulkMode::Idle;
+            return produced;
+        }
+        // wlink reverses every 4-byte chunk read from EP2 IN (operations.rs).
+        writeU32Be(tx + produced, word);
+        produced += 4;
+        readRemaining_ -= 4;
+        if (last)
+        {
+            seqActive_ = false;
+            bulkMode_ = BulkMode::Idle;
+        }
+    }
+
+    return produced;
 }
 
 Result Core::processPacket(IDmi& port, const uint8_t* rx, size_t rxLength,
@@ -295,8 +640,199 @@ Result Core::processPacket(IDmi& port, const uint8_t* rx, size_t rxLength,
         rxLength < 2 || rx[0] != kCmdPrefix)
         return ack(tx, 0x00, Status::UnsupportedCommand);
 
+    // Never leave DATA0 autoexec active across an unrelated EP1 command.
+    if (seqActive_ &&
+        !(rx[1] == kFamilyProgram && rxLength >= 4 &&
+          (rx[3] == kProgCommitFlashOp || rx[3] == kProgCommitFlashOpV103)))
+    {
+        clearBulkState(port);
+    }
+
     switch (rx[1])
     {
+        case kFamilyWriteRegion:
+        {
+            // 81 01 08 <start_addr:be> <len:be>
+            if (rxLength < 11)
+                return ack(tx, kFamilyWriteRegion, Status::TruncatedCommand);
+            clearBulkState(port);
+            writeAddr_ = readU32Be(rx + 3);
+            writeRemaining_ = readU32Be(rx + 7);
+            return ack(tx, kFamilyWriteRegion, Status::Ok);
+        }
+
+        case kFamilyReadRegion:
+        {
+            // 81 03 08 <start_addr:be> <len:be>
+            if (rxLength < 11)
+                return ack(tx, kFamilyReadRegion, Status::TruncatedCommand);
+            clearBulkState(port);
+            readAddr_ = readU32Be(rx + 3);
+            readRemaining_ = (readU32Be(rx + 7) + 3u) & ~3u;
+            return ack(tx, kFamilyReadRegion, Status::Ok);
+        }
+
+        case kFamilyProgram:
+        {
+            if (rxLength < 4)
+                return ack(tx, kFamilyProgram, Status::TruncatedCommand);
+
+            const uint8_t op = rx[3];
+            const uint8_t family = chipFamily_ ? chipFamily_ : hintFamily_;
+            const RamProfile profile = ramProfileForFamily(family);
+
+            switch (op)
+            {
+                case kProgPrepare:
+                    return replyByte(tx, kFamilyProgram, op, Status::Ok);
+
+                case kProgWriteFlashOp:
+                    clearBulkState(port);
+                    flashOpLoaded_ = false;
+                    bulkMode_ = BulkMode::ReceiveFlashOp;
+                    return replyByte(tx, kFamilyProgram, op, Status::Ok);
+
+                case kProgCommitFlashOp:
+                case kProgCommitFlashOpV103:
+                {
+                    if (bulkMode_ != BulkMode::ReceiveFlashOp)
+                        return replyByte(tx, kFamilyProgram, 0x00, Status::TargetUnavailable);
+
+                    flushPartialWord(port, profile.codeAddr, false);
+                    if (seqActive_)
+                    {
+                        if (!RiscvDebug::endSequentialAccess(port))
+                            bulkError_ = true;
+                        seqActive_ = false;
+                    }
+
+                    bool ok = !bulkError_;
+                    if (ok)
+                    {
+                        uint32_t resultA0 = 0xffu;
+                        ok = RiscvDebug::executeRamFunction(port,
+                                                            profile.codeAddr,
+                                                            profile.stackPointer,
+                                                            kFlashOpUnlock,
+                                                            0,
+                                                            0,
+                                                            resultA0) &&
+                             resultA0 == 0u;
+                    }
+
+                    bulkError_ = false;
+                    wordFill_ = 0;
+                    if (!ok)
+                    {
+                        bulkMode_ = BulkMode::Idle;
+                        flashOpLoaded_ = false;
+                        return replyByte(tx, kFamilyProgram, 0x00, Status::TargetUnavailable);
+                    }
+
+                    flashOpLoaded_ = true;
+                    bulkMode_ = BulkMode::FlashReady;
+                    return replyByte(tx, kFamilyProgram, op, Status::Ok);
+                }
+
+                case kProgWriteFlash:
+                case kProgWriteFlashVerify:
+                {
+                    if (!flashOpLoaded_)
+                        return buildConnectError(tx);
+
+                    clearBulkState(port);
+                    verifyFlash_ = (op == kProgWriteFlashVerify);
+                    if (writeRemaining_ > 0)
+                    {
+                        bulkMode_ = BulkMode::WriteFlash;
+                        chunkExpected_ = writeRemaining_ < profile.writePackSize
+                                             ? writeRemaining_
+                                             : profile.writePackSize;
+                    }
+                    else
+                    {
+                        bulkMode_ = BulkMode::FlashReady;
+                    }
+                    return replyByte(tx, kFamilyProgram, op, Status::Ok);
+                }
+
+                case kProgEraseFlash:
+                {
+                    clearBulkState(port);
+                    bool ok = false;
+                    if (flashOpLoaded_)
+                    {
+                        uint32_t resultA0 = 0xffu;
+                        ok = RiscvDebug::executeRamFunction(port,
+                                                            profile.codeAddr,
+                                                            profile.stackPointer,
+                                                            kFlashOpUnlock | kFlashOpMassErase,
+                                                            0,
+                                                            0,
+                                                            resultA0) &&
+                             resultA0 == 0u;
+                    }
+                    else
+                    {
+                        ok = RiscvDebug::massEraseFpec(port);
+                    }
+                    if (!ok) return buildConnectError(tx);
+                    return replyByte(tx, kFamilyProgram, op, Status::Ok);
+                }
+
+                case kProgEnd:
+                    clearBulkState(port);
+                    flashOpLoaded_ = false;
+                    return replyByte(tx, kFamilyProgram, op, Status::Ok);
+
+                case kProgReadMemory:
+                {
+                    clearBulkState(port);
+                    if (readRemaining_ == 0)
+                        return replyByte(tx, kFamilyProgram, op, Status::Ok);
+                    if ((readAddr_ & 3u) != 0 ||
+                        !RiscvDebug::beginSequentialRead(port, readAddr_))
+                    {
+                        readRemaining_ = 0;
+                        return buildConnectError(tx);
+                    }
+                    seqActive_ = true;
+                    bulkMode_ = BulkMode::ReadMemory;
+                    return replyByte(tx, kFamilyProgram, op, Status::Ok);
+                }
+
+                default:
+                    return ack(tx, kFamilyProgram, Status::UnsupportedCommand);
+            }
+        }
+
+        case kFamilyConfig:
+        {
+            if (rxLength < 4)
+                return ack(tx, kFamilyConfig, Status::TruncatedCommand);
+
+            switch (rx[3])
+            {
+                case kCfgCheckReadProtect:
+                {
+                    uint32_t obr = 0;
+                    const bool isProtected =
+                        connected_ &&
+                        RiscvDebug::readWord(port, kFlashObrAddr, obr) &&
+                        (obr & kFlashObrRdprtBit) != 0;
+                    return replyByte(tx, kFamilyConfig,
+                                     isProtected ? kFlagReadProtected : kFlagReadUnprotected,
+                                     Status::Ok);
+                }
+
+                case kCfgCheckWriteProtect:
+                    return replyByte(tx, kFamilyConfig, kFlagWriteUnprotected, Status::Ok);
+
+                default:
+                    return ack(tx, kFamilyConfig, Status::UnsupportedCommand);
+            }
+        }
+
         case kFamilyDmi:
         {
             // 81 08 06 <reg> <d3 d2 d1 d0> <op>
@@ -307,10 +843,7 @@ Result Core::processPacket(IDmi& port, const uint8_t* rx, size_t rxLength,
                 return {kDmiReplyLen, Status::TruncatedCommand};
             }
             const uint8_t reg = rx[3];
-            const uint32_t data = (static_cast<uint32_t>(rx[4]) << 24) |
-                                  (static_cast<uint32_t>(rx[5]) << 16) |
-                                  (static_cast<uint32_t>(rx[6]) << 8) |
-                                  static_cast<uint32_t>(rx[7]);
+            const uint32_t data = readU32Be(rx + 4);
             const uint8_t op = rx[8];
 
             if (op == kDmiOpRead)
@@ -331,11 +864,50 @@ Result Core::processPacket(IDmi& port, const uint8_t* rx, size_t rxLength,
             return {kDmiReplyLen, Status::UnsupportedCommand};
         }
 
-        case kFamilySpeed: // 81 0c 02 <family> <speed>: accept, host ignores reply.
-            return ack(tx, kFamilySpeed, Status::Ok);
+        case kFamilySpeed:
+            // 81 0c 02 <family> <speed>: wlink checks payload[0] == 0x01 (true).
+            if (rxLength >= 4) hintFamily_ = rx[3];
+            return replyByte(tx, kFamilySpeed, 0x01, Status::Ok);
 
-        case kFamilyReset: // 81 0b 01 01
+        case kFamilyReset:
+        {
+            // 81 0b 01 <mode>: 0x01 Soft, 0x02 Chip (halt), 0x03 Normal.
+            clearBulkState(port);
+            if (connected_ && rxLength >= 4)
+            {
+                if (rx[3] == kResetChip)
+                    RiscvDebug::resetAndHalt(port);
+                else if (rx[3] == kResetSoft || rx[3] == kResetNormal)
+                    RiscvDebug::resetAndRun(port);
+            }
             return ack(tx, kFamilyReset, Status::Ok);
+        }
+
+        case kFamilyChipInfo:
+        {
+            // 81 11 01 <family>: returns 20 raw bytes (not 0x82-framed), matching
+            // wlink's ESignature::from_raw: FLACAP, UID1, UID2, UID3, ChipID.
+            if (txCapacity < kChipInfoReplyLen)
+                return ack(tx, kFamilyChipInfo, Status::UnsupportedCommand);
+
+            uint32_t flacap = 0xe339e339u;
+            uint32_t uid1 = 0;
+            uint32_t uid2 = 0;
+            uint32_t uid3 = 0xe339e339u;
+            if (connected_)
+            {
+                RiscvDebug::readWord(port, kEsigFlacapAddr, flacap);
+                RiscvDebug::readWord(port, kEsigUid1Addr, uid1);
+                RiscvDebug::readWord(port, kEsigUid2Addr, uid2);
+                RiscvDebug::readWord(port, kEsigUid3Addr, uid3);
+            }
+            writeU32Be(tx + 0, flacap);
+            writeU32Be(tx + 4, uid1);
+            writeU32Be(tx + 8, uid2);
+            writeU32Be(tx + 12, uid3);
+            writeU32Be(tx + 16, chipId_);
+            return {kChipInfoReplyLen, Status::Ok};
+        }
 
         case kFamilyDiagnostics:
             if (rxLength < 4)
@@ -363,6 +935,8 @@ Result Core::processPacket(IDmi& port, const uint8_t* rx, size_t rxLength,
 
                 case kCtrlConnect:
                 {
+                    clearBulkState(port);
+                    flashOpLoaded_ = false;
                     connected_ = port.connect();
                     uint32_t chipId = 0;
                     uint8_t family = 0;
@@ -374,12 +948,25 @@ Result Core::processPacket(IDmi& port, const uint8_t* rx, size_t rxLength,
                     {
                         if (connected_) port.disconnect();
                         connected_ = false;
+                        chipFamily_ = 0;
+                        chipId_ = 0;
                         return buildConnectError(tx);
                     }
+                    chipFamily_ = family;
+                    chipId_ = chipId;
                     // Start the post-attach capture from a known clean point; if
                     // attachment itself fails, its evidence remains available.
                     port.clearDiagnostics();
                     return buildConnectReply(tx, family, chipId);
+                }
+
+                case kCtrlGetRomRamSplit:
+                {
+                    uint32_t obr = 0;
+                    uint8_t split = 0;
+                    if (connected_ && RiscvDebug::readWord(port, kFlashObrAddr, obr))
+                        split = static_cast<uint8_t>((obr >> 8) & 0x03u);
+                    return replyByte(tx, kFamilyControl, split, Status::Ok);
                 }
 
                 case kCtrlStop:
@@ -392,8 +979,12 @@ Result Core::processPacket(IDmi& port, const uint8_t* rx, size_t rxLength,
                         return ack(tx, kFamilyControl, Status::UnsupportedCommand);
                     // Park the physical link even if a caller issued raw DMI
                     // without first establishing a tracked connect session.
+                    clearBulkState(port);
+                    flashOpLoaded_ = false;
                     port.disconnect();
                     connected_ = false;
+                    chipFamily_ = 0;
+                    chipId_ = 0;
                     switchDutOn_(rx[3] == kCtrlPower3v3On);
                     return ack(tx, kFamilyControl, Status::Ok);
 

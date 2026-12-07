@@ -114,6 +114,7 @@ WCHLINK_SOURCES := \
 	src/wchlink/ch32_pioc_rvswio.cpp \
 	src/wchlink/ch32_wch_autoport.cpp \
 	src/wchlink/protocol.cpp \
+	src/wchlink/riscv_debug.cpp \
 	src/usb/usb_wchlink.cpp
 
 WCH_PROFILES := wchlink wchlink-rvswio wchlink-rvswio-emit \
@@ -269,8 +270,9 @@ HOST_TESTS := pioc_swd_protocol_test wch_rvswd_frame_test \
 HOST_TEST_BINS := $(addprefix $(BUILD_ROOT)/tests/,$(HOST_TESTS))
 HOST_TEST_OBJECTS := \
 	$(addprefix $(BUILD_ROOT)/tests/obj/tests/,$(addsuffix .o,$(HOST_TESTS))) \
-	$(BUILD_ROOT)/tests/obj/src/swd/cmsis_dap.o \
-	$(BUILD_ROOT)/tests/obj/src/wchlink/protocol.o
+	$(addprefix $(BUILD_ROOT)/tests/obj/src/swd/,cmsis_dap.o) \
+	$(BUILD_ROOT)/tests/obj/src/wchlink/protocol.o \
+	$(BUILD_ROOT)/tests/obj/src/wchlink/riscv_debug.o
 HOST_TEST_DEPS := $(HOST_TEST_OBJECTS:.o=.d)
 
 test: $(HOST_TEST_BINS)
@@ -282,7 +284,8 @@ $(BUILD_ROOT)/tests/wch_link_fixtures_test: $(BUILD_ROOT)/tests/obj/tests/wch_li
 $(BUILD_ROOT)/tests/cmsis_dap_test: $(BUILD_ROOT)/tests/obj/tests/cmsis_dap_test.o \
 	$(BUILD_ROOT)/tests/obj/src/swd/cmsis_dap.o
 $(BUILD_ROOT)/tests/wch_link_protocol_test: $(BUILD_ROOT)/tests/obj/tests/wch_link_protocol_test.o \
-	$(BUILD_ROOT)/tests/obj/src/wchlink/protocol.o
+	$(BUILD_ROOT)/tests/obj/src/wchlink/protocol.o \
+	$(BUILD_ROOT)/tests/obj/src/wchlink/riscv_debug.o
 $(BUILD_ROOT)/tests/usb_descriptors_test: $(BUILD_ROOT)/tests/obj/tests/usb_descriptors_test.o
 
 $(HOST_TEST_BINS):

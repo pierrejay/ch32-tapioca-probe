@@ -5,20 +5,21 @@
 
 #include "dmi_interface.hpp"
 
-// WCH-Link (minichlink -C linke) USB command decoder. Protocol documentation and
-// byte-level test fixtures:
+// WCH-Link (minichlink -C linke / wlink / probe-rs) USB command & bulk-data
+// decoder. Protocol documentation and byte-level test fixtures:
 //   docs/wch-link-usb-protocol.md
 //   tests/wch_link_fixtures.hpp
 //
-// Transport-independent: it consumes one EP1 OUT command packet and produces the
-// EP1 IN reply. It never runs a wire transaction itself - it calls IDmi.
+// Transport-independent: consumes EP1 OUT commands and EP2 OUT bulk payloads,
+// producing EP1 IN replies and EP2 IN bulk responses. Never runs a wire
+// transaction directly - it calls IDmi.
 namespace WchLink
 {
 
 constexpr size_t kPacketSize = 64;
 
-// Programmer type reported to minichlink. 0x12 (18) is decoded as WCH-LinkE
-// (pgm-wch-linke.c:402).
+// Programmer type reported to minichlink / wlink. 0x12 (18) is decoded as
+// WCH-LinkE (pgm-wch-linke.c:402).
 constexpr uint8_t kProgrammerTypeLinkE = 0x12;
 
 enum class Status : uint8_t
@@ -35,26 +36,38 @@ struct Result
     Status status = Status::Ok;
 };
 
-// Session-owning command decoder.
+// Session-owning command and bulk-data decoder.
 //
-// With a valid output buffer of at least four bytes, processPacket always produces
-// a non-empty reply. The USB caller supplies a full 64-byte packet buffer.
+// Must remain trivially default-constructible (no in-class member initializers)
+// so the static firmware instance requires no C++ global constructor. Call
+// init() before use.
 class Core
 {
 public:
     using DutPowerSwitch = void (*)(bool on);
 
-    // Explicit runtime initialization keeps the static firmware instance free
-    // of C++ global-constructor requirements.
-    void init(DutPowerSwitch switchDutOn = nullptr)
-    {
-        switchDutOn_ = switchDutOn;
-        connected_ = false;
-    }
+    void init(DutPowerSwitch switchDutOn = nullptr);
 
+    // EP1 command/reply handler. Always produces a non-empty reply when
+    // txCapacity >= 4.
     Result processPacket(IDmi& port,
                          const uint8_t* rx,
                          size_t rxLength,
+                         uint8_t* tx,
+                         size_t txCapacity = kPacketSize);
+
+    // EP2 OUT bulk-data handler (WriteFlashOP blob or WriteFlash chunks).
+    // Returns the EP2 IN reply length (0 when more OUT packets are expected;
+    // 4 bytes for the per-chunk WriteFlash completion status).
+    size_t processDataPacket(IDmi& port,
+                             const uint8_t* rx,
+                             size_t rxLength,
+                             uint8_t* tx,
+                             size_t txCapacity = kPacketSize);
+
+    // EP2 IN bulk-read puller (Program::ReadMemory). Writes the next 1..64 byte
+    // packet into tx and returns its length, or 0 when no bulk read is active.
+    size_t nextDataReply(IDmi& port,
                          uint8_t* tx,
                          size_t txCapacity = kPacketSize);
 
@@ -64,8 +77,43 @@ public:
     void reset(IDmi& port);
 
 private:
+    enum class BulkMode : uint8_t
+    {
+        Idle,
+        ReceiveFlashOp,
+        FlashReady,
+        WriteFlash,
+        ReadMemory,
+    };
+
+    void clearBulkState(IDmi& port);
+    bool streamWord(IDmi& port, uint32_t baseAddr, uint32_t word);
+    bool flushPartialWord(IDmi& port, uint32_t baseAddr, bool accumulateSum);
+    bool runCurrentFlashChunk(IDmi& port);
+
     DutPowerSwitch switchDutOn_;
     bool connected_;
+    uint8_t chipFamily_;
+    uint8_t hintFamily_;
+    uint32_t chipId_;
+
+    BulkMode bulkMode_;
+    bool flashOpLoaded_;
+    bool verifyFlash_;
+    bool seqActive_;
+    bool bulkError_;
+
+    uint32_t writeAddr_;
+    uint32_t writeRemaining_;
+    uint32_t chunkExpected_;
+    uint32_t chunkReceived_;
+    uint32_t chunkSum_;
+
+    uint32_t readAddr_;
+    uint32_t readRemaining_;
+
+    uint8_t wordBuf_[4];
+    uint8_t wordFill_;
 };
 
 } // namespace WchLink

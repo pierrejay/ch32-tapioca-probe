@@ -105,6 +105,7 @@ int main()
 
     checkBaseConfiguration(Dap::configuration, 1, 0x01, 0x82);
     checkBaseConfiguration(Wch::configuration, 1, 0x01, 0x81);
+    checkBaseConfiguration(Wch::configuration, 1, 0x02, 0x82);
     assert(Dap::configuration[8] == Dap::kMaxPower);
     assert(Wch::configuration[8] == Wch::kMaxPower);
     checkUartConfiguration(Dap::configurationWithUart, 3,
