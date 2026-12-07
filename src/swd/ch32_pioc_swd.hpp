@@ -48,6 +48,8 @@ private:
     };
 
     uint32_t requestedClockHz_ = 1000000;
+    uint8_t halfDelay_ = 5;
+    bool fastMode_ = false;
     uint8_t turnaroundCycles_ = 1;
     uint8_t idleCycles_ = 0;
     uint8_t pinState_ = 0x83; // SWCLK, SWDIO and nRESET deasserted.

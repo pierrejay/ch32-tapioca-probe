@@ -36,8 +36,8 @@ int main(void)
     g_usb.init(nullptr);
 #endif
 
-    uint8_t rx[UsbCmsisDap::kPacketSize];
-    uint8_t tx[UsbCmsisDap::kPacketSize];
+    static uint8_t rx[UsbCmsisDap::kPacketSize];
+    static uint8_t tx[UsbCmsisDap::kPacketSize];
 
     while (1)
     {

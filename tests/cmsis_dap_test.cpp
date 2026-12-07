@@ -198,7 +198,7 @@ int main()
 {
     FakeSwd swd;
     CmsisDap::Core dap;
-    uint8_t tx[64] = {};
+    uint8_t tx[CmsisDap::kPacketSize] = {};
 
     {
         const uint8_t rx[] = {0x00, 0x02};
@@ -206,6 +206,19 @@ int main()
         assert(result.status == CmsisDap::Status::Ok);
         assert(tx[0] == 0x00 && tx[1] != 0);
         assert(strstr((const char*)tx + 2, "CMSIS-DAP") != nullptr);
+
+        const uint8_t packetCount[] = {0x00, 0xfe};
+        const auto countResult = dap.processPacket(swd, packetCount, sizeof(packetCount), tx);
+        assert(countResult.status == CmsisDap::Status::Ok);
+        assert(countResult.responseLength == 3);
+        assert(tx[0] == 0x00 && tx[1] == 1 && tx[2] == CmsisDap::kPacketCount);
+
+        const uint8_t packetSize[] = {0x00, 0xff};
+        const auto sizeResult = dap.processPacket(swd, packetSize, sizeof(packetSize), tx);
+        assert(sizeResult.status == CmsisDap::Status::Ok);
+        assert(sizeResult.responseLength == 4);
+        const uint16_t advertisedSize = static_cast<uint16_t>(tx[2] | (tx[3] << 8u));
+        assert(tx[0] == 0x00 && tx[1] == 2 && advertisedSize == CmsisDap::kPacketSize);
     }
 
     {
@@ -281,7 +294,7 @@ int main()
         const unsigned sequencesBeforeOversizedBlock = jtag.sequenceCount;
         const uint8_t oversizedBlock[] = {0x06, 0, 16, 0, 0x02};
         result = jtagDap.processPacket(jtagSwd, &jtag, oversizedBlock,
-                                       sizeof(oversizedBlock), tx);
+                                       sizeof(oversizedBlock), tx, 64);
         assert(result.status == CmsisDap::Status::Ok);
         assert(result.responseLength == 4 && tx[1] == 0 && tx[2] == 0 &&
                tx[3] == ISwd::AckError);
@@ -495,14 +508,14 @@ int main()
         uint8_t rx[3 + 16] = {0x05, 0, 15};
         memset(rx + 3, 0x02, 16);
         swd.transferCount = 0;
-        auto result = dap.processPacket(swd, rx, sizeof(rx) - 1, tx);
+        auto result = dap.processPacket(swd, rx, sizeof(rx) - 1, tx, 64);
         assert(result.responseLength == 63);
         assert(tx[1] == 15 && tx[2] == ISwd::AckOk);
         assert(swd.transferCount == 15);
 
         rx[2] = 16;
         swd.transferCount = 0;
-        result = dap.processPacket(swd, rx, sizeof(rx), tx);
+        result = dap.processPacket(swd, rx, sizeof(rx), tx, 64);
         assert(result.status == CmsisDap::Status::Ok);
         assert(result.responseLength == 3);
         assert(tx[1] == 0 && tx[2] == ISwd::AckError);
@@ -612,7 +625,7 @@ int main()
         const unsigned transfersBefore = swd.transferCount;
         const uint8_t oversizedRead[] = {0x06, 0, 16, 0, 0x02};
         auto result = dap.processPacket(swd, oversizedRead,
-                                        sizeof(oversizedRead), tx);
+                                        sizeof(oversizedRead), tx, 64);
         assert(result.status == CmsisDap::Status::Ok);
         assert(result.responseLength == 4 && tx[1] == 0 && tx[2] == 0 &&
                tx[3] == ISwd::AckError);
@@ -627,6 +640,105 @@ int main()
         assert(result.responseLength == 4 && tx[1] == 0 && tx[2] == 0 &&
                tx[3] == ISwd::AckError);
         assert(swd.transferCount == transfersBefore);
+    }
+
+    {
+        // 512-byte CMSIS-DAP v2 blocks: 127 read words fill 512 bytes exactly;
+        // 128 words overflow and are rejected before touching the target.
+        swd.nextRead = 0x20000000u;
+        swd.transferCount = 0;
+        const uint8_t maxRead[] = {0x06, 0, 127, 0, 0x02};
+        auto result = dap.processPacket(swd, maxRead, sizeof(maxRead), tx);
+        assert(result.status == CmsisDap::Status::Ok);
+        assert(result.responseLength == 512);
+        assert(tx[1] == 127 && tx[2] == 0 && tx[3] == ISwd::AckOk);
+        assert(tx[4] == 0x00 && tx[5] == 0x00 && tx[6] == 0x00 && tx[7] == 0x20);
+        assert(tx[508] == 126 && tx[509] == 0x00 && tx[510] == 0x00 && tx[511] == 0x20);
+        assert(swd.transferCount == 127);
+
+        const uint8_t overflowRead[] = {0x06, 0, 128, 0, 0x02};
+        swd.transferCount = 0;
+        result = dap.processPacket(swd, overflowRead, sizeof(overflowRead), tx);
+        assert(result.status == CmsisDap::Status::Ok);
+        assert(result.responseLength == 4 && tx[1] == 0 && tx[2] == 0 &&
+               tx[3] == ISwd::AckError);
+        assert(swd.transferCount == 0);
+
+        // 126 write words = 5 + 504 = 509 bytes (max write block in 512 bytes).
+        uint8_t maxWrite[5 + 126 * 4] = {0x06, 0, 126, 0, 0x01};
+        for (uint32_t i = 0; i < 126; ++i)
+        {
+            const uint32_t value = 0x55000000u + i;
+            maxWrite[5 + i * 4 + 0] = static_cast<uint8_t>(value);
+            maxWrite[5 + i * 4 + 1] = static_cast<uint8_t>(value >> 8u);
+            maxWrite[5 + i * 4 + 2] = static_cast<uint8_t>(value >> 16u);
+            maxWrite[5 + i * 4 + 3] = static_cast<uint8_t>(value >> 24u);
+        }
+        swd.transferCount = 0;
+        result = dap.processPacket(swd, maxWrite, sizeof(maxWrite), tx);
+        assert(result.status == CmsisDap::Status::Ok);
+        assert(result.responseLength == 4);
+        assert(tx[1] == 126 && tx[2] == 0 && tx[3] == ISwd::AckOk);
+        assert(swd.transferCount == 127); // 126 AP writes + final RDBUFF
+        assert(swd.lastWrite == 0x55000000u + 125u);
+    }
+
+    {
+        // Multi-packet framing helper used by USBFS RX IRQ to complete
+        // 64-byte-aligned commands without requiring a host ZLP.
+        assert(!CmsisDap::commandComplete(nullptr, 0));
+
+        const uint8_t info[] = {0x00, 0xff};
+        assert(!CmsisDap::commandComplete(info, 1));
+        assert(CmsisDap::commandComplete(info, 2));
+
+        // Exact 64-byte DAP_Transfer: 12 writes (12*5=60) + 1 read (1) + 3 hdr.
+        uint8_t exact64[64] = {0x05, 0, 13};
+        for (size_t i = 0; i < 12; ++i) exact64[3 + i * 5] = 0x01; // AP write
+        exact64[63] = 0x02; // DP read
+        assert(!CmsisDap::commandComplete(exact64, 63));
+        assert(CmsisDap::commandComplete(exact64, 64));
+
+        // Exact 128-byte DAP_Transfer: 25 writes (25*5=125) + 3 hdr.
+        uint8_t exact128[128] = {0x05, 0, 25};
+        for (size_t i = 0; i < 25; ++i) exact128[3 + i * 5] = 0x01;
+        assert(!CmsisDap::commandComplete(exact128, 64));
+        assert(!CmsisDap::commandComplete(exact128, 127));
+        assert(CmsisDap::commandComplete(exact128, 128));
+
+        // TransferMatchValue (bit 4) carries a 4-byte payload even with RnW=1.
+        const uint8_t matchVal[] = {0x05, 0, 1, 0x12, 1, 2, 3, 4};
+        assert(!CmsisDap::commandComplete(matchVal, 4));
+        assert(!CmsisDap::commandComplete(matchVal, 7));
+        assert(CmsisDap::commandComplete(matchVal, 8));
+
+        // DAP_TransferBlock write of 15 words = 65 bytes (must NOT complete at 64).
+        uint8_t blockWrite15[65] = {0x06, 0, 15, 0, 0x01};
+        assert(!CmsisDap::commandComplete(blockWrite15, 64));
+        assert(CmsisDap::commandComplete(blockWrite15, 65));
+
+        // DAP_TransferBlock read is always 5 bytes.
+        const uint8_t blockRead[] = {0x06, 0, 127, 0, 0x02};
+        assert(!CmsisDap::commandComplete(blockRead, 4));
+        assert(CmsisDap::commandComplete(blockRead, 5));
+
+        // DAP_SWJ_Sequence with 0 means 256 bits = 32 data bytes (34 total).
+        uint8_t swj256[34] = {0x12, 0};
+        assert(!CmsisDap::commandComplete(swj256, 33));
+        assert(CmsisDap::commandComplete(swj256, 34));
+
+        // DAP_SWD_Sequence: 8 output sequences of 64 bits (8 * 9 = 72 + 2 = 74 B).
+        uint8_t swdSeq[74] = {0x1d, 8};
+        for (size_t i = 0; i < 8; ++i) swdSeq[2 + i * 9] = 0x00; // 64-bit output
+        assert(!CmsisDap::commandComplete(swdSeq, 64));
+        assert(!CmsisDap::commandComplete(swdSeq, 73));
+        assert(CmsisDap::commandComplete(swdSeq, 74));
+
+        // DAP_JTAG_Sequence: 7 sequences of 64 bits (7 * 9 = 63 + 2 = 65 B).
+        uint8_t jtagSeq[65] = {0x14, 7};
+        for (size_t i = 0; i < 7; ++i) jtagSeq[2 + i * 9] = 0x80; // 64-bit + TDO
+        assert(!CmsisDap::commandComplete(jtagSeq, 64));
+        assert(CmsisDap::commandComplete(jtagSeq, 65));
     }
 
     {

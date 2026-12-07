@@ -19,13 +19,24 @@ constexpr uint8_t CtrlSequence = 0x02;
 constexpr uint8_t CtrlPins = 0x04;
 constexpr uint8_t CtrlIdle = 0x08;
 constexpr uint8_t CtrlDataPhase = 0x10;
+constexpr uint8_t CtrlFast = 0x20;
 constexpr uint8_t CtrlGo = 0x80;
 
-// A complete SWD command is far below 1 ms at the fixed 1 MHz wire clock.
-// Use elapsed time rather than a compiler-dependent instruction-loop budget.
-constexpr uint32_t EngineTimeoutUs = 5000;
-constexpr uint8_t FixedHalfPeriodNops = 16;
-constexpr uint32_t FixedClockHz = 1000000;
+// A complete SWD command is far below 1 ms at >= 100 kHz; keep a generous 10 ms
+// timeout for slow clocks down to ~30 kHz.
+constexpr uint32_t EngineTimeoutUs = 10000;
+constexpr uint32_t DefaultClockHz = 1000000;
+constexpr uint32_t FastClockThresholdHz = 3500000;
+constexpr uint32_t PiocClockHz = 48000000;
+
+uint8_t computeHalfDelay(uint32_t frequencyHz)
+{
+    if (frequencyHz == 0) return 5;
+    const uint32_t bitCycles = PiocClockHz / frequencyHz;
+    if (bitCycles <= 24u) return 1;
+    const uint32_t delay = (bitCycles - 18u + 3u) / 6u;
+    return delay > 255u ? 255u : static_cast<uint8_t>(delay);
+}
 
 constexpr uint8_t VendorConfigure = 0x80;
 constexpr uint8_t VendorStatistics = 0x81;
@@ -81,6 +92,7 @@ void Ch32PiocSwd::loadEngine()
     R8_DATA_REG9 = 0;
     R8_DATA_REG10 = turnaroundCycles_;
     R8_DATA_REG11 = idleCycles_;
+    R8_DATA_REG12 = halfDelay_;
 
     R8_SYS_CFG = RB_MST_RESET;
     R8_SYS_CFG = RB_MST_IO_EN0 | RB_MST_IO_EN1;
@@ -108,10 +120,21 @@ bool Ch32PiocSwd::runCommand(uint8_t command)
     // First observe GO being consumed. This is an explicit command/response
     // generation boundary and prevents a stale STATUS from satisfying a new
     // transaction even across the CPU/PIOC clock-domain synchronizer.
-    while ((R8_DATA_REG0 & CtrlGo) != 0 &&
-           (uint32_t)(Time::micros() - startedUs) < EngineTimeoutUs) {}
-    while ((R8_DATA_REG0 & CtrlGo) == 0 && R8_DATA_REG1 == 0 &&
-           (uint32_t)(Time::micros() - startedUs) < EngineTimeoutUs) {}
+    // Sample Time::micros() sparsely so fast (~10 us) transfers are not slowed
+    // by TIM2 atomic rollover reads on every spin iteration.
+    uint32_t poll = 0;
+    while ((R8_DATA_REG0 & CtrlGo) != 0)
+    {
+        if ((++poll & 31u) == 0 &&
+            (uint32_t)(Time::micros() - startedUs) >= EngineTimeoutUs)
+            break;
+    }
+    while ((R8_DATA_REG0 & CtrlGo) == 0 && R8_DATA_REG1 == 0)
+    {
+        if ((++poll & 31u) == 0 &&
+            (uint32_t)(Time::micros() - startedUs) >= EngineTimeoutUs)
+            break;
+    }
     if ((R8_DATA_REG0 & CtrlGo) == 0 && R8_DATA_REG1 != 0) return true;
 
     ++statistics_.mailboxTimeouts;
@@ -137,10 +160,10 @@ void Ch32PiocSwd::disconnect()
 
 void Ch32PiocSwd::setClockHz(uint32_t frequencyHz)
 {
-    // Version 1 deliberately exposes one silicon-qualified timing profile.
-    // Keep the CMSIS-DAP request for diagnostics without pretending that the
-    // physical clock changed.
-    requestedClockHz_ = frequencyHz ? frequencyHz : FixedClockHz;
+    requestedClockHz_ = frequencyHz ? frequencyHz : DefaultClockHz;
+    fastMode_ = requestedClockHz_ >= FastClockThresholdHz;
+    halfDelay_ = computeHalfDelay(requestedClockHz_);
+    if (engineLoaded_) R8_DATA_REG12 = halfDelay_;
 }
 
 void Ch32PiocSwd::setTurnaround(uint8_t cycles)
@@ -159,6 +182,7 @@ uint8_t Ch32PiocSwd::transfer(uint8_t request, uint32_t* data)
     R8_DATA_REG2 = PiocSwdProtocol::requestFrame(request);
     R8_DATA_REG10 = turnaroundCycles_;
     R8_DATA_REG11 = idleCycles_;
+    R8_DATA_REG12 = halfDelay_;
     if (!read)
     {
         const uint32_t value = data ? *data : 0;
@@ -167,6 +191,7 @@ uint8_t Ch32PiocSwd::transfer(uint8_t request, uint32_t* data)
     }
 
     uint8_t command = read ? CtrlRead : 0;
+    if (fastMode_) command |= CtrlFast;
     if (idleCycles_ != 0) command |= CtrlIdle;
     if (dataPhase_) command |= CtrlDataPhase;
     if (!runCommand(command))
@@ -351,7 +376,7 @@ size_t Ch32PiocSwd::vendorCommand(const uint8_t* request, size_t requestLength,
             write16(response + 2, completed);
             write32(response + 4, data);
             write32(response + 8, statistics_.transfers);
-            response[12] = FixedHalfPeriodNops;
+            response[12] = fastMode_ ? 0 : halfDelay_;
             response[13] = R8_DATA_REG8 & 1u;
             response[14] = 0;
             return 15;

@@ -4,22 +4,25 @@
 ; This engine is intentionally derived from Tapioca's silicon-validated
 ; mdio_master.ASM cadence, not lifted from an existing SWD blob:
 ;
-;   write: drive data -> clock falls -> fixed HALF -> clock rises -> fixed HALF
-;   read:  clock falls -> fixed HALF -> sample data -> clock rises -> fixed HALF
+;   write: drive data -> clock falls -> half period -> clock rises -> half period
+;   read:  clock falls -> half period -> sample data -> clock rises -> half period
 ;
 ; IO0 / PC18 = SWCLK (output)
 ; IO1 / PC19 = SWDIO (bidirectional, pull-up while released)
 ;
-; Direction changes publish the complete mode byte atomically. Driven bits are
-; read back from the physical pad before SWCLK falls; write DATA/PARITY mailbox
-; values therefore double as an electrical self-check for vendor diagnostics.
+; Two timing profiles are supported via CTRL.bit5 (FAST) and REG12 (HALF_DELAY):
+;   - Variable clock (CTRL.bit5 = 0): HALF loops HALF_DELAY (1..255) times,
+;     spanning ~30 kHz to ~2.4 MHz (HALF_DELAY = 5 matches the original 1 MHz
+;     qualified profile, keeping electrical readback on driven bits).
+;   - Fast clock (CTRL.bit5 = 1): unrolled ~4.36 MHz path (11 cycles/bit at
+;     48 MHz, ~104 ns low / ~125 ns high), eliminating CALL HALF overhead.
 ;
 ; The CPU only accesses the DATA_REG mailbox.  The PIOC owns both pads for the
 ; complete connected session, including SWJ sequences and pin writes.
 ;
 ; Mailbox (STATUS is always published last):
-;   REG0  CTRL       bit7 GO, bit4 WAIT/FAULT data phase, bit3 idle-enabled,
-;                    bit2 pins, bit1 sequence, bit0 read
+;   REG0  CTRL       bit7 GO, bit5 FAST (~4.36 MHz), bit4 WAIT/FAULT data phase,
+;                    bit3 idle-enabled, bit2 pins, bit1 sequence, bit0 read
 ;   REG1  STATUS     0 busy, 1 complete
 ;   REG2  FRAME      transfer: pre-encoded 8-bit SWD request, LSB first;
 ;                    sequence: bit0; pins: bit0 SWCLK, bit1 SWDIO
@@ -29,6 +32,8 @@
 ;   REG9  RX_PARITY  bit0
 ;   REG10 TURN       turnaround cycles (1..4)
 ;   REG11 IDLE       idle cycles (used when CTRL.bit3 is set)
+;   REG12 HALF_DELAY loop iterations for variable HALF (1..255, default 5 = 1 MHz)
+;   REG13 DELAY_TMP  scratch counter for HALF
 ;==============================================================================
 
 INCLUDE             pioc_sfr.inc
@@ -50,6 +55,8 @@ TX_PARITY           EQU   SFR_DATA_REG8
 RX_PARITY           EQU   SFR_DATA_REG9
 TURN_COUNT          EQU   SFR_DATA_REG10
 IDLE_COUNT          EQU   SFR_DATA_REG11
+HALF_DELAY          EQU   SFR_DATA_REG12
+DELAY_TMP           EQU   SFR_DATA_REG13
 
 MCU_START:
                     CLR   SFR_PORT_DIR
@@ -79,8 +86,6 @@ PIN_COMMAND:        MOV   FRAME,A
                     JMP   PUBLISH_DONE
 
 ; ---- single-bit SWJ sequence command ---------------------------------------
-; Splitting uncommon SWJ sequences into one-bit mailbox commands keeps the
-; PIOC program small while guaranteeing that the CPU never owns the pads.
 SEQUENCE_COMMAND:   BTSC  CTRL,0
                     JMP   SEQUENCE_READ
 
@@ -103,6 +108,9 @@ TRANSFER_COMMAND:   BS    SFR_PORT_IO,SB_PORT_OUT0
                     BS    SFR_PORT_IO,SB_PORT_OUT1
                     MOVA1F 0X0F
 
+                    BTSC  CTRL,5
+                    JMP   TRANSFER_FAST
+
                     MOV   FRAME,A
                     MOVA  SFR_DATA_EXCH
                     CALL  DRIVE8_LSB
@@ -122,7 +130,7 @@ TRANSFER_COMMAND:   BS    SFR_PORT_IO,SB_PORT_OUT0
                     BTSC  CTRL,0
                     JMP   TRANSFER_READ
 
-; ---- write data -------------------------------------------------------------
+; ---- write data (variable clock) --------------------------------------------
 TRANSFER_WRITE:     CALL  TURNAROUND
 
                     ; Preload WDATA[0] before enabling the output driver.
@@ -157,7 +165,7 @@ TRANSFER_WRITE:     CALL  TURNAROUND
                     MOVA  TX_PARITY
                     JMP   TRANSFER_OK
 
-; ---- read data --------------------------------------------------------------
+; ---- read data (variable clock) ---------------------------------------------
 TRANSFER_READ:      CLR   SFR_DATA_EXCH
                     CALL  SAMPLE8_LSB
                     MOV   SFR_DATA_EXCH,A
@@ -184,6 +192,93 @@ TRANSFER_READ:      CLR   SFR_DATA_EXCH
                     BS    SFR_PORT_IO,SB_PORT_OUT1
                     MOVA1F 0X0F
                     JMP   TRANSFER_OK
+
+; ---- fast SWD transfer (~4.36 MHz at 48 MHz PIOC) ---------------------------
+TRANSFER_FAST:      MOV   FRAME,A
+                    MOVA  SFR_DATA_EXCH
+                    CALL  DRIVE8_FAST
+
+                    MOVA1F 0X0D
+                    CALL  TURNAROUND_FAST
+                    CLR   SFR_DATA_EXCH
+                    CALL  SAMPLE_ACK3_FAST
+                    MOV   SFR_DATA_EXCH,A
+                    MOVA  ACK
+
+                    ADDL  0XFF
+                    JNZ   TRANSFER_NOT_OK
+
+                    BTSC  CTRL,0
+                    JMP   TRANSFER_READ_FAST
+
+TRANSFER_WRITE_FAST:
+                    CALL  TURNAROUND_FAST
+                    MOV   DATA0,A
+                    MOVA  SFR_DATA_EXCH
+                    BP2F  BO_PORT_OUT1,0
+                    MOVA1F 0X0F
+                    CALL  DRIVE8_FAST
+                    MOV   DATA1,A
+                    MOVA  SFR_DATA_EXCH
+                    CALL  DRIVE8_FAST
+                    MOV   DATA2,A
+                    MOVA  SFR_DATA_EXCH
+                    CALL  DRIVE8_FAST
+                    MOV   DATA3,A
+                    MOVA  SFR_DATA_EXCH
+                    CALL  DRIVE8_FAST
+                    MOV   TX_PARITY,A
+                    MOVA  SFR_DATA_EXCH
+                    CALL  DRIVE_BIT0_FAST
+                    JMP   TRANSFER_OK_FAST
+
+TRANSFER_READ_FAST:
+                    CLR   SFR_DATA_EXCH
+                    CALL  SAMPLE8_FAST
+                    MOV   SFR_DATA_EXCH,A
+                    MOVA  DATA0
+                    CLR   SFR_DATA_EXCH
+                    CALL  SAMPLE8_FAST
+                    MOV   SFR_DATA_EXCH,A
+                    MOVA  DATA1
+                    CLR   SFR_DATA_EXCH
+                    CALL  SAMPLE8_FAST
+                    MOV   SFR_DATA_EXCH,A
+                    MOVA  DATA2
+                    CLR   SFR_DATA_EXCH
+                    CALL  SAMPLE8_FAST
+                    MOV   SFR_DATA_EXCH,A
+                    MOVA  DATA3
+
+                    CLR   SFR_DATA_EXCH
+                    CALL  SAMPLE_BIT0_FAST
+                    MOV   SFR_DATA_EXCH,A
+                    MOVA  RX_PARITY
+
+                    CALL  TURNAROUND_FAST
+                    BS    SFR_PORT_IO,SB_PORT_OUT1
+                    MOVA1F 0X0F
+
+TRANSFER_OK_FAST:   BTSC  CTRL,3
+                    JMP   IDLE_CYCLES_FAST
+                    BS    SFR_PORT_IO,SB_PORT_OUT1
+                    JMP   PUBLISH_DONE
+
+IDLE_CYCLES_FAST:   BC    SFR_PORT_IO,SB_PORT_OUT1
+                    MOV   IDLE_COUNT,A
+                    MOVA  SFR_DATA_EXCH
+IDLE_LOOP_FAST:     BC    SFR_PORT_IO,SB_PORT_OUT0
+                    NOP
+                    NOP
+                    NOP
+                    NOP
+                    BS    SFR_PORT_IO,SB_PORT_OUT0
+                    NOP
+                    NOP
+                    DECSZ SFR_DATA_EXCH,1
+                    JMP   IDLE_LOOP_FAST
+                    BS    SFR_PORT_IO,SB_PORT_OUT1
+                    JMP   PUBLISH_DONE
 
 ; WAIT/FAULT can optionally carry a dummy data phase. Every other ACK value is
 ; a protocol error and requires the Arm-defined turnaround + 33-clock backoff.
@@ -271,7 +366,7 @@ PUBLISH_DONE:       MOVL  0X01
                     MOVA  STATUS
                     JMP   WAIT_GO
 
-; ---- timing and bit primitives ---------------------------------------------
+; ---- variable-clock timing and bit primitives -------------------------------
 ; TURN_COUNT is always clamped to 1..4 by the CPU.
 TURNAROUND:         MOV   TURN_COUNT,A
                     MOVA  SFR_DATA_EXCH
@@ -319,8 +414,8 @@ SAMPLE_ACK3:        BC    SFR_PORT_IO,SB_PORT_OUT0
                     CALL  HALF
                     RET
 
-; Drive SFR_DATA_EXCH bits 0..7, SWD wire order. Unlike MDIO, SWDIO is
-; established before SWCLK falls, matching CMSIS-DAP cadence.
+; Drive SFR_DATA_EXCH bits 0..7, SWD wire order. SWDIO is established before
+; SWCLK falls, matching CMSIS-DAP cadence.
 DRIVE8_LSB:         BP2F  BO_PORT_OUT1,0
                     NOP
                     NOP
@@ -430,23 +525,266 @@ SAMPLE8_LSB:        BC    SFR_PORT_IO,SB_PORT_OUT0
                     CALL  HALF
                     RET
 
-; Tapioca's measured MDIO profile uses the same 16-NOP half period. SWD write
-; setup/readback adds a few high-phase cycles; the resulting profile is
-; end-to-end qualified through CMSIS-DAP/OpenOCD at a requested 1 MHz.
-HALF:               NOP
+; ---- fast-clock (~4.36 MHz) primitives: 11 cycles/bit at 48 MHz ------------
+TURNAROUND_FAST:    MOV   TURN_COUNT,A
+                    MOVA  SFR_DATA_EXCH
+TURN_LOOP_FAST:     BC    SFR_PORT_IO,SB_PORT_OUT0
                     NOP
                     NOP
                     NOP
                     NOP
+                    BS    SFR_PORT_IO,SB_PORT_OUT0
+                    NOP
+                    NOP
+                    DECSZ SFR_DATA_EXCH,1
+                    JMP   TURN_LOOP_FAST
+                    RET
+
+DRIVE_BIT0_FAST:    BP2F  BO_PORT_OUT1,0
+                    BC    SFR_PORT_IO,SB_PORT_OUT0
                     NOP
                     NOP
                     NOP
                     NOP
+                    BS    SFR_PORT_IO,SB_PORT_OUT0
                     NOP
                     NOP
                     NOP
                     NOP
+                    RET
+
+SAMPLE_BIT0_FAST:   BC    SFR_PORT_IO,SB_PORT_OUT0
                     NOP
                     NOP
                     NOP
+                    NOP
+                    BG2F  BI_PORT_IN1,0
+                    BS    SFR_PORT_IO,SB_PORT_OUT0
+                    NOP
+                    NOP
+                    NOP
+                    NOP
+                    RET
+
+SAMPLE_ACK3_FAST:   BC    SFR_PORT_IO,SB_PORT_OUT0
+                    NOP
+                    NOP
+                    NOP
+                    NOP
+                    BG2F  BI_PORT_IN1,0
+                    BS    SFR_PORT_IO,SB_PORT_OUT0
+                    NOP
+                    NOP
+                    NOP
+                    NOP
+                    BC    SFR_PORT_IO,SB_PORT_OUT0
+                    NOP
+                    NOP
+                    NOP
+                    NOP
+                    BG2F  BI_PORT_IN1,1
+                    BS    SFR_PORT_IO,SB_PORT_OUT0
+                    NOP
+                    NOP
+                    NOP
+                    NOP
+                    BC    SFR_PORT_IO,SB_PORT_OUT0
+                    NOP
+                    NOP
+                    NOP
+                    NOP
+                    BG2F  BI_PORT_IN1,2
+                    BS    SFR_PORT_IO,SB_PORT_OUT0
+                    NOP
+                    NOP
+                    NOP
+                    NOP
+                    RET
+
+DRIVE8_FAST:        BP2F  BO_PORT_OUT1,0
+                    BC    SFR_PORT_IO,SB_PORT_OUT0
+                    NOP
+                    NOP
+                    NOP
+                    NOP
+                    BS    SFR_PORT_IO,SB_PORT_OUT0
+                    NOP
+                    NOP
+                    NOP
+                    NOP
+                    BP2F  BO_PORT_OUT1,1
+                    BC    SFR_PORT_IO,SB_PORT_OUT0
+                    NOP
+                    NOP
+                    NOP
+                    NOP
+                    BS    SFR_PORT_IO,SB_PORT_OUT0
+                    NOP
+                    NOP
+                    NOP
+                    NOP
+                    BP2F  BO_PORT_OUT1,2
+                    BC    SFR_PORT_IO,SB_PORT_OUT0
+                    NOP
+                    NOP
+                    NOP
+                    NOP
+                    BS    SFR_PORT_IO,SB_PORT_OUT0
+                    NOP
+                    NOP
+                    NOP
+                    NOP
+                    BP2F  BO_PORT_OUT1,3
+                    BC    SFR_PORT_IO,SB_PORT_OUT0
+                    NOP
+                    NOP
+                    NOP
+                    NOP
+                    BS    SFR_PORT_IO,SB_PORT_OUT0
+                    NOP
+                    NOP
+                    NOP
+                    NOP
+                    BP2F  BO_PORT_OUT1,4
+                    BC    SFR_PORT_IO,SB_PORT_OUT0
+                    NOP
+                    NOP
+                    NOP
+                    NOP
+                    BS    SFR_PORT_IO,SB_PORT_OUT0
+                    NOP
+                    NOP
+                    NOP
+                    NOP
+                    BP2F  BO_PORT_OUT1,5
+                    BC    SFR_PORT_IO,SB_PORT_OUT0
+                    NOP
+                    NOP
+                    NOP
+                    NOP
+                    BS    SFR_PORT_IO,SB_PORT_OUT0
+                    NOP
+                    NOP
+                    NOP
+                    NOP
+                    BP2F  BO_PORT_OUT1,6
+                    BC    SFR_PORT_IO,SB_PORT_OUT0
+                    NOP
+                    NOP
+                    NOP
+                    NOP
+                    BS    SFR_PORT_IO,SB_PORT_OUT0
+                    NOP
+                    NOP
+                    NOP
+                    NOP
+                    BP2F  BO_PORT_OUT1,7
+                    BC    SFR_PORT_IO,SB_PORT_OUT0
+                    NOP
+                    NOP
+                    NOP
+                    NOP
+                    BS    SFR_PORT_IO,SB_PORT_OUT0
+                    NOP
+                    NOP
+                    NOP
+                    NOP
+                    RET
+
+SAMPLE8_FAST:       BC    SFR_PORT_IO,SB_PORT_OUT0
+                    NOP
+                    NOP
+                    NOP
+                    NOP
+                    BG2F  BI_PORT_IN1,0
+                    BS    SFR_PORT_IO,SB_PORT_OUT0
+                    NOP
+                    NOP
+                    NOP
+                    NOP
+                    BC    SFR_PORT_IO,SB_PORT_OUT0
+                    NOP
+                    NOP
+                    NOP
+                    NOP
+                    BG2F  BI_PORT_IN1,1
+                    BS    SFR_PORT_IO,SB_PORT_OUT0
+                    NOP
+                    NOP
+                    NOP
+                    NOP
+                    BC    SFR_PORT_IO,SB_PORT_OUT0
+                    NOP
+                    NOP
+                    NOP
+                    NOP
+                    BG2F  BI_PORT_IN1,2
+                    BS    SFR_PORT_IO,SB_PORT_OUT0
+                    NOP
+                    NOP
+                    NOP
+                    NOP
+                    BC    SFR_PORT_IO,SB_PORT_OUT0
+                    NOP
+                    NOP
+                    NOP
+                    NOP
+                    BG2F  BI_PORT_IN1,3
+                    BS    SFR_PORT_IO,SB_PORT_OUT0
+                    NOP
+                    NOP
+                    NOP
+                    NOP
+                    BC    SFR_PORT_IO,SB_PORT_OUT0
+                    NOP
+                    NOP
+                    NOP
+                    NOP
+                    BG2F  BI_PORT_IN1,4
+                    BS    SFR_PORT_IO,SB_PORT_OUT0
+                    NOP
+                    NOP
+                    NOP
+                    NOP
+                    BC    SFR_PORT_IO,SB_PORT_OUT0
+                    NOP
+                    NOP
+                    NOP
+                    NOP
+                    BG2F  BI_PORT_IN1,5
+                    BS    SFR_PORT_IO,SB_PORT_OUT0
+                    NOP
+                    NOP
+                    NOP
+                    NOP
+                    BC    SFR_PORT_IO,SB_PORT_OUT0
+                    NOP
+                    NOP
+                    NOP
+                    NOP
+                    BG2F  BI_PORT_IN1,6
+                    BS    SFR_PORT_IO,SB_PORT_OUT0
+                    NOP
+                    NOP
+                    NOP
+                    NOP
+                    BC    SFR_PORT_IO,SB_PORT_OUT0
+                    NOP
+                    NOP
+                    NOP
+                    NOP
+                    BG2F  BI_PORT_IN1,7
+                    BS    SFR_PORT_IO,SB_PORT_OUT0
+                    NOP
+                    NOP
+                    NOP
+                    NOP
+                    RET
+
+; Variable half-period loop. HALF_DELAY is clamped to 1..255 by the CPU
+; (HALF_DELAY = 5 matches the original 16-NOP ~1 MHz profile).
+HALF:               MOV   HALF_DELAY,A
+                    MOVA  DELAY_TMP
+HALF_LOOP:          DECSZ DELAY_TMP,1
+                    JMP   HALF_LOOP
                     RET
