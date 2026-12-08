@@ -54,8 +54,16 @@ int main(void)
 
         const CmsisDap::Result result =
             g_dap.processPacket(g_swd, &g_jtag, rx, rxLength, tx, sizeof(tx));
-        g_usb.finish(tx, result.status == CmsisDap::Status::Ok
-                           ? result.responseLength
-                           : 0);
+        if (result.status == CmsisDap::Status::Ok)
+        {
+            g_usb.finish(tx, result.responseLength);
+        }
+        else
+        {
+            // Always emit DAP_Invalid (0xFF) on malformed commands so
+            // pipelined hosts (PACKET_COUNT = 2) never desynchronize.
+            const uint8_t invalidReply = 0xff;
+            g_usb.finish(&invalidReply, 1);
+        }
     }
 }

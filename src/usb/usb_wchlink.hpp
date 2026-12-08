@@ -29,11 +29,15 @@ public:
     void requestUartRxDrain();
 #endif
 
-    // Copies the pending OUT command. EP1 OUT stays NAKed until finish().
+    // Copies the pending OUT command unless an EP2 OUT packet is waiting
+    // (guarantees trailing flash_op data drains before CommitFlashOP).
+    // EP1 OUT stays NAKed until finish().
     bool takeNextPacket(uint8_t* destination, size_t& length);
 
     // USB reset or suspend released the session; main must release the target.
-    bool takeSessionReset();
+    // Pass suppressEp2TxTimeout=true during WriteFlash so hosts that do not
+    // read per-chunk EP2 IN ACKs are not reset mid-transfer.
+    bool takeSessionReset(bool suppressEp2TxTimeout = false);
 
     // Sends the reply on EP1 IN, then re-arms EP1 OUT once the IN completes.
     // length must be >= 1 (the decoder guarantees a non-empty reply).
@@ -101,6 +105,8 @@ private:
     volatile bool ep2PacketPending_ = false;
     volatile bool ep2TxBusy_ = false;
     volatile uint32_t ep2TxStartedMs_ = 0;
+    volatile uint32_t sessionEpoch_ = 0;
+    uint32_t activeDataEpoch_ = 0;
     volatile bool sessionResetPending_ = false;
 #ifdef UART_BRIDGE
     volatile uint8_t cdcOutPendingLength_ = 0;

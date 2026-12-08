@@ -22,21 +22,10 @@ constexpr uint8_t CtrlDataPhase = 0x10;
 constexpr uint8_t CtrlFast = 0x20;
 constexpr uint8_t CtrlGo = 0x80;
 
-// A complete SWD command is far below 1 ms at >= 100 kHz; keep a generous 10 ms
-// timeout for slow clocks down to ~30 kHz.
-constexpr uint32_t EngineTimeoutUs = 10000;
+// A complete SWD command is far below 1 ms at >= 100 kHz; keep a 25 ms
+// timeout to cover the slowest clock (~31 kHz) even with 255 idle cycles.
+constexpr uint32_t EngineTimeoutUs = 25000;
 constexpr uint32_t DefaultClockHz = 1000000;
-constexpr uint32_t FastClockThresholdHz = 3500000;
-constexpr uint32_t PiocClockHz = 48000000;
-
-uint8_t computeHalfDelay(uint32_t frequencyHz)
-{
-    if (frequencyHz == 0) return 5;
-    const uint32_t bitCycles = PiocClockHz / frequencyHz;
-    if (bitCycles <= 24u) return 1;
-    const uint32_t delay = (bitCycles - 18u + 3u) / 6u;
-    return delay > 255u ? 255u : static_cast<uint8_t>(delay);
-}
 
 constexpr uint8_t VendorConfigure = 0x80;
 constexpr uint8_t VendorStatistics = 0x81;
@@ -161,8 +150,8 @@ void Ch32PiocSwd::disconnect()
 void Ch32PiocSwd::setClockHz(uint32_t frequencyHz)
 {
     requestedClockHz_ = frequencyHz ? frequencyHz : DefaultClockHz;
-    fastMode_ = requestedClockHz_ >= FastClockThresholdHz;
-    halfDelay_ = computeHalfDelay(requestedClockHz_);
+    fastMode_ = PiocSwdProtocol::useFastMode(requestedClockHz_);
+    halfDelay_ = PiocSwdProtocol::computeHalfDelay(requestedClockHz_);
     if (engineLoaded_) R8_DATA_REG12 = halfDelay_;
 }
 

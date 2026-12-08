@@ -48,7 +48,7 @@ private:
     };
 
     uint32_t requestedClockHz_ = 1000000;
-    uint8_t halfDelay_ = 5;
+    uint8_t halfDelay_ = 6;
     bool fastMode_ = false;
     uint8_t turnaroundCycles_ = 1;
     uint8_t idleCycles_ = 0;

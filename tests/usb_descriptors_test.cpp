@@ -116,6 +116,24 @@ int main()
                            Wch::kCdcControlInterface, Wch::kCdcDataInterface,
                            Wch::kCdcNotifyEndpoint, Wch::kCdcOutEndpoint,
                            Wch::kCdcInEndpoint);
+    // Verify the UART-composite WCH-Link configuration also carries EP1 and EP2.
+    {
+        bool hasEp1Out = false, hasEp1In = false, hasEp2Out = false, hasEp2In = false;
+        for (size_t off = 0; off < sizeof(Wch::configurationWithUart);)
+        {
+            const uint8_t len = Wch::configurationWithUart[off];
+            if (Wch::configurationWithUart[off + 1] == kEndpoint)
+            {
+                const uint8_t addr = Wch::configurationWithUart[off + 2];
+                if (addr == 0x01) hasEp1Out = true;
+                if (addr == 0x81) hasEp1In = true;
+                if (addr == 0x02) hasEp2Out = true;
+                if (addr == 0x82) hasEp2In = true;
+            }
+            off += len;
+        }
+        assert(hasEp1Out && hasEp1In && hasEp2Out && hasEp2In);
+    }
     assert(Dap::configurationWithUart[8] == Dap::kMaxPower);
     assert(Wch::configurationWithUart[8] == Wch::kMaxPower);
     assert(Wch::device[4] == 0x00);

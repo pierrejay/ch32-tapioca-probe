@@ -12,8 +12,12 @@ The machine-usable request/reply byte arrays live in
 ## Transport (verified)
 
 - Device `1a86:8010`, **interface 0** claimed directly (`pgm-wch-linke.c:158,260`).
-- Bulk **OUT `0x01`** for commands, bulk **IN `0x81`** for replies, `WCHTIMEOUT = 5000` ms
-  (`wch_link_command`, `pgm-wch-linke.c:59,71,81`).
+- Bulk **OUT `0x01`** / **IN `0x81`** for commands and replies (`WCHTIMEOUT = 5000` ms,
+  `wch_link_command`, `pgm-wch-linke.c:59,71,81`).
+- Bulk **OUT `0x02`** / **IN `0x82`** for `wlink` bulk data: uploading the host's
+  `flash_op` RAM routine and firmware write chunks on OUT `0x02`, and returning
+  4-byte chunk completion ACKs (`41 01 01 04` OK / `05` error) or big-endian
+  memory-dump words on IN `0x82`.
 - **Every command triggers an IN read.** `wch_link_command` always issues the
   `0x81` bulk-IN after the OUT, even when the caller passes `reply = NULL`
   (`pgm-wch-linke.c:74–81`). **Design consequence:** the probe must answer *every*

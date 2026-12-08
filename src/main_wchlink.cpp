@@ -90,6 +90,8 @@ int main(void)
 
     uint8_t rx[UsbWchLink::kPacketSize];
     uint8_t tx[UsbWchLink::kPacketSize];
+    uint8_t pendingWriteAck[4] = {};
+    bool hasPendingWriteAck = false;
 
     while (1)
     {
@@ -98,7 +100,17 @@ int main(void)
         if (g_usb.pollCdc()) ActivityLed::notify();
 #endif
 
-        if (g_usb.takeSessionReset()) g_core.reset(g_port);
+        if (g_usb.takeSessionReset(g_core.bulkWriteActive()))
+        {
+            hasPendingWriteAck = false;
+            g_core.reset(g_port);
+        }
+
+        if (hasPendingWriteAck && !g_usb.dataTxBusy())
+        {
+            if (g_usb.sendDataPacket(pendingWriteAck, sizeof(pendingWriteAck)))
+                hasPendingWriteAck = false;
+        }
 
         // Always drain EP2 OUT before EP1 OUT so the final bytes of a flash_op
         // upload land in target RAM before CommitFlashOP (81 02 01 07) runs.
@@ -108,25 +120,27 @@ int main(void)
             const size_t ep2ReplyLen =
                 g_core.processDataPacket(g_port, rx, rxLength, tx, sizeof(tx));
             ActivityLed::notify();
-            if (ep2ReplyLen > 0)
+            if (ep2ReplyLen == sizeof(pendingWriteAck))
             {
-                while (!g_usb.sendDataPacket(tx, ep2ReplyLen))
+                // Keep EP2 OUT flowing even if a host (e.g. minichlink with
+                // FORCE_EXTERNAL_CHIP_DETECTION=0) does not read per-chunk ACKs.
+                // Coalesce any unread ACK while preserving sticky errors (0x05).
+                if (hasPendingWriteAck)
                 {
-                    ActivityLed::tick();
-#ifdef UART_BRIDGE
-                    g_usb.pollCdc();
-#endif
-                    if (g_usb.takeSessionReset())
-                    {
-                        g_core.reset(g_port);
-                        break;
-                    }
+                    if (pendingWriteAck[3] != 0x05)
+                        pendingWriteAck[3] = tx[3];
+                }
+                else if (!g_usb.sendDataPacket(tx, ep2ReplyLen))
+                {
+                    for (size_t i = 0; i < sizeof(pendingWriteAck); ++i)
+                        pendingWriteAck[i] = tx[i];
+                    hasPendingWriteAck = true;
                 }
             }
             continue;
         }
 
-        if (!g_usb.dataTxBusy())
+        if (!hasPendingWriteAck && !g_usb.dataTxBusy())
         {
             const size_t ep2ReplyLen =
                 g_core.nextDataReply(g_port, tx, sizeof(tx));
@@ -142,6 +156,7 @@ int main(void)
 
         const WchLink::Result result =
             g_core.processPacket(g_port, rx, rxLength, tx, sizeof(tx));
+        if (!g_core.bulkWriteActive()) hasPendingWriteAck = false;
         ActivityLed::notify(); // a host command was handled (mostly target DMI while flashing)
 
         // The decoder guarantees a non-empty reply for every command, so the host

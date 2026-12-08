@@ -10,6 +10,7 @@ namespace
 constexpr uint8_t kDmData0 = 0x04;
 constexpr uint8_t kDmData1 = 0x05;
 constexpr uint8_t kDmControl = 0x10;
+constexpr uint8_t kDmStatus = 0x11;
 constexpr uint8_t kDmHartInfo = 0x12;
 constexpr uint8_t kDmAbstractCs = 0x16;
 constexpr uint8_t kDmCommand = 0x17;
@@ -17,6 +18,9 @@ constexpr uint8_t kDmAbstractAuto = 0x18;
 constexpr uint8_t kDmProgBuf0 = 0x20;
 constexpr uint8_t kDmProgBuf1 = 0x21;
 constexpr uint8_t kDmProgBuf2 = 0x22;
+
+constexpr uint32_t kDmStatusAllHalted = 1u << 9;
+constexpr uint32_t kDmStatusAllRunning = 1u << 11;
 
 constexpr uint32_t kAbstractSize32 = 2u << 20;
 constexpr uint32_t kAbstractPostExec = 1u << 18;
@@ -60,7 +64,50 @@ bool writeDmiRetry(IDmi& port, uint8_t address, uint32_t value)
     return false;
 }
 
-bool prepareSequentialDataPointers(IDmi& port)
+bool waitDmStatus(IDmi& port, uint32_t mask, uint32_t expected,
+                  uint32_t pollLimit = 256)
+{
+    for (uint32_t i = 0; i < pollLimit; ++i)
+    {
+        uint32_t status = 0;
+        if (!readDmiRetry(port, kDmStatus, status)) return false;
+        if ((status & mask) == expected) return true;
+    }
+    return false;
+}
+
+bool disableAutoExecSafely(IDmi& port)
+{
+    const bool idle = waitAbstract(port);
+    const bool disabled = writeDmiRetry(port, kDmAbstractAuto, 0);
+    return idle && disabled;
+}
+
+bool saveSeqRegs(IDmi& port, SavedSeqRegs& saved)
+{
+    saved.valid = false;
+    if (!readRegister(port, kRegX8, saved.x8) ||
+        !readRegister(port, kRegX9, saved.x9) ||
+        !readRegister(port, kRegX10, saved.x10) ||
+        !readRegister(port, kRegX11, saved.x11))
+        return false;
+    saved.valid = true;
+    return true;
+}
+
+bool restoreSeqRegs(IDmi& port, SavedSeqRegs& saved)
+{
+    if (!saved.valid) return true;
+    saved.valid = false;
+    clearAbstractError(port);
+    const bool r8 = writeRegister(port, kRegX8, saved.x8);
+    const bool r9 = writeRegister(port, kRegX9, saved.x9);
+    const bool r10 = writeRegister(port, kRegX10, saved.x10);
+    const bool r11 = writeRegister(port, kRegX11, saved.x11);
+    return r8 && r9 && r10 && r11;
+}
+
+bool prepareSequentialDataPointers(IDmi& port, SavedSeqRegs* saved)
 {
     uint32_t hartInfo = 0;
     if (!writeDmiRetry(port, kDmAbstractAuto, 0) ||
@@ -68,9 +115,17 @@ bool prepareSequentialDataPointers(IDmi& port)
         !readDmiRetry(port, kDmHartInfo, hartInfo))
         return false;
 
+    if (saved != nullptr && !saveSeqRegs(port, *saved))
+        return false;
+
     const uint32_t data0Address = 0xe0000000u | (hartInfo & 0x7ffu);
-    return writeRegister(port, kRegX10, data0Address) &&
-           writeRegister(port, kRegX11, data0Address + 4u);
+    if (!writeRegister(port, kRegX10, data0Address) ||
+        !writeRegister(port, kRegX11, data0Address + 4u))
+    {
+        if (saved != nullptr) restoreSeqRegs(port, *saved);
+        return false;
+    }
+    return true;
 }
 
 } // namespace
@@ -118,13 +173,21 @@ bool readWord(IDmi& port, uint32_t address, uint32_t& value)
     if (!writeDmiRetry(port, kDmAbstractAuto, 0) ||
         !clearAbstractError(port))
         return false;
+
+    uint32_t savedX8 = 0;
+    if (!readRegister(port, kRegX8, savedX8)) return false;
+
     // c.lw x8, 0(x8); c.ebreak
-    if (!writeDmiRetry(port, kDmProgBuf0, 0x90024000u) ||
-        !writeDmiRetry(port, kDmData0, address) ||
-        !writeDmiRetry(port, kDmCommand, accessRegister(kRegX8, true, true, true)) ||
-        !waitAbstract(port))
-        return false;
-    return readRegister(port, kRegX8, value);
+    const bool ok =
+        writeDmiRetry(port, kDmProgBuf0, 0x90024000u) &&
+        writeDmiRetry(port, kDmData0, address) &&
+        writeDmiRetry(port, kDmCommand, accessRegister(kRegX8, true, true, true)) &&
+        waitAbstract(port) &&
+        readRegister(port, kRegX8, value);
+
+    clearAbstractError(port);
+    const bool restored = writeRegister(port, kRegX8, savedX8);
+    return ok && restored;
 }
 
 bool writeWord(IDmi& port, uint32_t address, uint32_t value)
@@ -133,18 +196,31 @@ bool writeWord(IDmi& port, uint32_t address, uint32_t value)
     if (!writeDmiRetry(port, kDmAbstractAuto, 0) ||
         !clearAbstractError(port))
         return false;
-    // c.sw x8, 0(x9); c.ebreak
-    if (!writeDmiRetry(port, kDmProgBuf0, 0x9002c080u) ||
-        !writeRegister(port, kRegX9, address) ||
-        !writeRegister(port, kRegX8, value) ||
-        !writeDmiRetry(port, kDmCommand, accessRegister(0, false, false, true)))
+
+    uint32_t savedX8 = 0;
+    uint32_t savedX9 = 0;
+    if (!readRegister(port, kRegX8, savedX8) ||
+        !readRegister(port, kRegX9, savedX9))
         return false;
-    return waitAbstract(port);
+
+    // c.sw x8, 0(x9); c.ebreak
+    const bool ok =
+        writeDmiRetry(port, kDmProgBuf0, 0x9002c080u) &&
+        writeRegister(port, kRegX9, address) &&
+        writeRegister(port, kRegX8, value) &&
+        writeDmiRetry(port, kDmCommand, accessRegister(0, false, false, true)) &&
+        waitAbstract(port);
+
+    clearAbstractError(port);
+    const bool restoredX8 = writeRegister(port, kRegX8, savedX8);
+    const bool restoredX9 = writeRegister(port, kRegX9, savedX9);
+    return ok && restoredX8 && restoredX9;
 }
 
-bool beginSequentialWrite(IDmi& port, uint32_t address, uint32_t firstValue)
+bool beginSequentialWrite(IDmi& port, uint32_t address, uint32_t firstValue,
+                          SavedSeqRegs* saved)
 {
-    if ((address & 3u) != 0 || !prepareSequentialDataPointers(port))
+    if ((address & 3u) != 0 || !prepareSequentialDataPointers(port, saved))
         return false;
 
     // c.lw x8,0(x10); c.lw x9,0(x11)
@@ -159,7 +235,8 @@ bool beginSequentialWrite(IDmi& port, uint32_t address, uint32_t firstValue)
         !waitAbstract(port) ||
         !writeDmiRetry(port, kDmAbstractAuto, 1u))
     {
-        writeDmiRetry(port, kDmAbstractAuto, 0);
+        disableAutoExecSafely(port);
+        if (saved != nullptr) restoreSeqRegs(port, *saved);
         return false;
     }
     return true;
@@ -167,14 +244,17 @@ bool beginSequentialWrite(IDmi& port, uint32_t address, uint32_t firstValue)
 
 bool writeSequentialWord(IDmi& port, uint32_t value)
 {
-    if (writeDmiRetry(port, kDmData0, value)) return true;
-    writeDmiRetry(port, kDmAbstractAuto, 0);
-    return false;
+    if (!waitAbstract(port) || !writeDmiRetry(port, kDmData0, value))
+    {
+        disableAutoExecSafely(port);
+        return false;
+    }
+    return true;
 }
 
-bool beginSequentialRead(IDmi& port, uint32_t address)
+bool beginSequentialRead(IDmi& port, uint32_t address, SavedSeqRegs* saved)
 {
-    if ((address & 3u) != 0 || !prepareSequentialDataPointers(port))
+    if ((address & 3u) != 0 || !prepareSequentialDataPointers(port, saved))
         return false;
 
     // c.lw x8,0(x11); c.lw x9,0(x8)
@@ -188,7 +268,8 @@ bool beginSequentialRead(IDmi& port, uint32_t address)
         !waitAbstract(port) ||
         !writeDmiRetry(port, kDmAbstractAuto, 1u))
     {
-        writeDmiRetry(port, kDmAbstractAuto, 0);
+        disableAutoExecSafely(port);
+        if (saved != nullptr) restoreSeqRegs(port, *saved);
         return false;
     }
     return true;
@@ -196,26 +277,26 @@ bool beginSequentialRead(IDmi& port, uint32_t address)
 
 bool readSequentialWord(IDmi& port, uint32_t& value, bool last)
 {
-    if (last)
-    {
-        if (!writeDmiRetry(port, kDmAbstractAuto, 0) || !waitAbstract(port))
-        {
-            writeDmiRetry(port, kDmAbstractAuto, 0);
-            return false;
-        }
-    }
-    if (!readDmiRetry(port, kDmData0, value))
+    if (!waitAbstract(port))
     {
         writeDmiRetry(port, kDmAbstractAuto, 0);
+        return false;
+    }
+    if (last && !writeDmiRetry(port, kDmAbstractAuto, 0))
+        return false;
+    if (!readDmiRetry(port, kDmData0, value))
+    {
+        disableAutoExecSafely(port);
         return false;
     }
     return true;
 }
 
-bool endSequentialAccess(IDmi& port)
+bool endSequentialAccess(IDmi& port, SavedSeqRegs* saved)
 {
-    const bool disabled = writeDmiRetry(port, kDmAbstractAuto, 0);
-    return disabled && waitAbstract(port);
+    const bool stopped = disableAutoExecSafely(port);
+    const bool restored = saved != nullptr ? restoreSeqRegs(port, *saved) : true;
+    return stopped && restored;
 }
 
 bool executeRamFunction(IDmi& port,
@@ -258,21 +339,26 @@ bool executeRamFunction(IDmi& port,
 
 bool resetAndRun(IDmi& port)
 {
-    writeDmiRetry(port, kDmAbstractAuto, 0);
-    return writeDmiRetry(port, kDmControl, 0x80000003u) && // haltreq | ndmreset | dmactive
-           writeDmiRetry(port, kDmControl, 0x90000001u) && // haltreq | ackhavereset | dmactive
-           writeDmiRetry(port, kDmControl, 0x40000001u) && // resumereq | dmactive
-           writeDmiRetry(port, kDmControl, 0x00000001u);   // dmactive
+    disableAutoExecSafely(port);
+    if (!writeDmiRetry(port, kDmControl, 0x80000003u) || // haltreq | ndmreset | dmactive
+        !writeDmiRetry(port, kDmControl, 0x90000001u) || // haltreq | ackhavereset | dmactive
+        !waitDmStatus(port, kDmStatusAllHalted, kDmStatusAllHalted) ||
+        !writeDmiRetry(port, kDmControl, 0x40000001u) || // resumereq | dmactive
+        !waitDmStatus(port, kDmStatusAllRunning, kDmStatusAllRunning))
+        return false;
+    return writeDmiRetry(port, kDmControl, 0x00000001u); // dmactive
 }
 
 bool resetAndHalt(IDmi& port)
 {
-    writeDmiRetry(port, kDmAbstractAuto, 0);
-    const bool ok =
+    disableAutoExecSafely(port);
+    const bool halted =
         writeDmiRetry(port, kDmControl, 0x80000003u) &&
-        writeDmiRetry(port, kDmControl, 0x90000001u);
+        writeDmiRetry(port, kDmControl, 0x90000001u) &&
+        waitDmStatus(port, kDmStatusAllHalted, kDmStatusAllHalted);
+    const bool cleared = writeDmiRetry(port, kDmControl, 0x00000001u);
     clearAbstractError(port);
-    return ok;
+    return halted && cleared;
 }
 
 bool massEraseFpec(IDmi& port)
@@ -284,11 +370,18 @@ bool massEraseFpec(IDmi& port)
     constexpr uint32_t kKey1 = 0x45670123u;
     constexpr uint32_t kKey2 = 0xcdef89abu;
     constexpr uint32_t kStatrBsy = 1u << 0;
+    constexpr uint32_t kStatrWrprtErr = 1u << 4;
+    constexpr uint32_t kStatrEop = 1u << 5;
     constexpr uint32_t kCtlrMer = 1u << 2;
     constexpr uint32_t kCtlrStrt = 1u << 6;
+    constexpr uint32_t kCtlrLock = 1u << 7;
 
     if (!writeWord(port, kFlashKeyr, kKey1) ||
         !writeWord(port, kFlashKeyr, kKey2))
+        return false;
+
+    // Clear sticky error/EOP flags before starting mass erase.
+    if (!writeWord(port, kFlashStatr, kStatrWrprtErr | kStatrEop))
         return false;
 
     uint32_t ctlr = 0;
@@ -297,21 +390,22 @@ bool massEraseFpec(IDmi& port)
         !writeWord(port, kFlashCtlr, ctlr | kCtlrMer | kCtlrStrt))
         return false;
 
-    bool done = false;
+    bool ok = false;
     for (uint32_t i = 0; i < 50000; ++i)
     {
         uint32_t statr = 0;
-        if (!readWord(port, kFlashStatr, statr)) return false;
+        if (!readWord(port, kFlashStatr, statr)) break;
         if ((statr & kStatrBsy) == 0)
         {
-            done = true;
+            ok = (statr & kStatrWrprtErr) == 0;
+            writeWord(port, kFlashStatr, kStatrWrprtErr | kStatrEop);
             break;
         }
     }
-    if (!done) return false;
 
-    if (!readWord(port, kFlashCtlr, ctlr)) return false;
-    return writeWord(port, kFlashCtlr, ctlr & ~kCtlrMer);
+    if (readWord(port, kFlashCtlr, ctlr))
+        writeWord(port, kFlashCtlr, (ctlr & ~kCtlrMer) | kCtlrLock);
+    return ok;
 }
 
 } // namespace RiscvDebug

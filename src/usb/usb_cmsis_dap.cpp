@@ -360,11 +360,16 @@ bool UsbCmsisDap::takeSessionReset()
 {
     ScopedIrqMask usbIrq(USBFS_IRQn);
     const uint32_t now = Time::millis();
-    const bool reset = sessionResetPending_ ||
-        (txBusy_ &&
-         (uint32_t)(now - txStartedMs_) >= kAbandonedReplyTimeoutMs);
+    const bool replyTimedOut =
+        txBusy_ &&
+        (uint32_t)(now - txStartedMs_) >= kAbandonedReplyTimeoutMs;
+    const bool reset = sessionResetPending_ || replyTimedOut;
     sessionResetPending_ = false;
-    if (reset) resetCmsisDapEndpoints(false, false);
+    // IRQ-driven resets (BUS_RST, SET_CONFIGURATION, SET_INTERFACE,
+    // CLEAR_FEATURE, SUSPEND) already reset the endpoints once at the event
+    // boundary. Only purge here on an abandoned TX timeout so the first command
+    // of a newly configured session is never dropped.
+    if (replyTimedOut) resetCmsisDapEndpoints(false, false);
     return reset;
 }
 
@@ -873,6 +878,7 @@ void UsbCmsisDap::onIrq()
         if (USBFSD->MIS_ST & USBFS_UMS_SUSPEND)
         {
             sleepStatus_ |= 0x02;
+            resetCmsisDapEndpoints(false, false);
             sessionResetPending_ = true;
 #ifdef UART_BRIDGE
             if (uart_)

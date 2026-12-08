@@ -199,6 +199,7 @@ void UsbWchLink::resetEp1(bool resetOutToggle, bool resetInToggle)
     packetTaken_ = false;
     txBusy_ = false;
     txStartedMs_ = 0;
+    ++sessionEpoch_;
 }
 
 void UsbWchLink::resetEp2(bool resetOutToggle, bool resetInToggle)
@@ -214,6 +215,7 @@ void UsbWchLink::resetEp2(bool resetOutToggle, bool resetInToggle)
     ep2PacketPending_ = false;
     ep2TxBusy_ = false;
     ep2TxStartedMs_ = 0;
+    ++sessionEpoch_;
 }
 
 void UsbWchLink::init(UartBridge* uart)
@@ -315,28 +317,34 @@ bool UsbWchLink::takeNextPacket(uint8_t* destination, size_t& length)
 {
     bool available = false;
     ScopedIrqMask usbIrq(USBFS_IRQn);
-    if (packetPending_ && !packetTaken_)
+    if (packetPending_ && !packetTaken_ && !ep2PacketPending_)
     {
         length = pendingLength_;
         memcpy(destination, ep1_, length);
         packetTaken_ = true;
+        activeDataEpoch_ = sessionEpoch_;
         available = true;
     }
     return available;
 }
 
-bool UsbWchLink::takeSessionReset()
+bool UsbWchLink::takeSessionReset(bool suppressEp2TxTimeout)
 {
     bool pending;
     ScopedIrqMask usbIrq(USBFS_IRQn);
+    const uint32_t now = Time::millis();
     const bool replyTimedOut =
         (txBusy_ &&
-         (uint32_t)(Time::millis() - txStartedMs_) >= kAbandonedReplyTimeoutMs) ||
-        (ep2TxBusy_ &&
-         (uint32_t)(Time::millis() - ep2TxStartedMs_) >= kAbandonedReplyTimeoutMs);
+         (uint32_t)(now - txStartedMs_) >= kAbandonedReplyTimeoutMs) ||
+        (!suppressEp2TxTimeout && ep2TxBusy_ &&
+         (uint32_t)(now - ep2TxStartedMs_) >= kAbandonedReplyTimeoutMs);
     pending = sessionResetPending_ || replyTimedOut;
     sessionResetPending_ = false;
-    if (pending)
+    // IRQ-driven resets (BUS_RST, SET_CONFIGURATION, SET_INTERFACE,
+    // CLEAR_FEATURE, SUSPEND) already reset the endpoints once at the event
+    // boundary. Only purge here on an abandoned TX timeout so a command from
+    // the newly configured session is never dropped.
+    if (replyTimedOut)
     {
         resetEp1(false, false);
         resetEp2(false, false);
@@ -383,6 +391,7 @@ bool UsbWchLink::takeNextDataPacket(uint8_t* destination, size_t& length)
         memcpy(destination, ep2_, length);
         ep2PacketPending_ = false;
         ep2PendingLength_ = 0;
+        activeDataEpoch_ = sessionEpoch_;
         USBFSD->UEP2_CTRL_H = (USBFSD->UEP2_CTRL_H & ~USBFS_UEP_R_RES_MASK) |
                               USBFS_UEP_R_RES_ACK;
         available = true;
@@ -396,7 +405,7 @@ bool UsbWchLink::sendDataPacket(const uint8_t* data, size_t length)
 
     bool accepted = false;
     ScopedIrqMask usbIrq(USBFS_IRQn);
-    if (!ep2TxBusy_)
+    if (activeDataEpoch_ == sessionEpoch_ && !ep2TxBusy_)
     {
         memcpy(ep2_ + kEp2TxOffset, data, length);
         USBFSD->UEP2_TX_LEN = (uint16_t)length;
@@ -896,6 +905,8 @@ void UsbWchLink::onIrq()
         if (USBFSD->MIS_ST & USBFS_UMS_SUSPEND)
         {
             sleepStatus_ |= 0x02;
+            resetEp1(false, false);
+            resetEp2(false, false);
             sessionResetPending_ = true;
 #ifdef UART_BRIDGE
             if (uart_)

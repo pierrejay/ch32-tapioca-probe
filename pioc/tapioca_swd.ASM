@@ -12,16 +12,16 @@
 ;
 ; Two timing profiles are supported via CTRL.bit5 (FAST) and REG12 (HALF_DELAY):
 ;   - Variable clock (CTRL.bit5 = 0): HALF loops HALF_DELAY (1..255) times,
-;     spanning ~30 kHz to ~2.4 MHz (HALF_DELAY = 5 matches the original 1 MHz
-;     qualified profile, keeping electrical readback on driven bits).
-;   - Fast clock (CTRL.bit5 = 1): unrolled ~4.36 MHz path (11 cycles/bit at
-;     48 MHz, ~104 ns low / ~125 ns high), eliminating CALL HALF overhead.
+;     spanning ~31 kHz to ~2.53 MHz (HALF_DELAY = 6 stays <= 1.0 MHz on both
+;     reads and writes, keeping electrical readback on driven bits).
+;   - Fast clock (CTRL.bit5 = 1): unrolled 4.00 MHz path (12 cycles/bit at
+;     48 MHz, 125 ns low / 125 ns high, 50% duty cycle), eliminating CALL HALF.
 ;
 ; The CPU only accesses the DATA_REG mailbox.  The PIOC owns both pads for the
 ; complete connected session, including SWJ sequences and pin writes.
 ;
 ; Mailbox (STATUS is always published last):
-;   REG0  CTRL       bit7 GO, bit5 FAST (~4.36 MHz), bit4 WAIT/FAULT data phase,
+;   REG0  CTRL       bit7 GO, bit5 FAST (4.00 MHz), bit4 WAIT/FAULT data phase,
 ;                    bit3 idle-enabled, bit2 pins, bit1 sequence, bit0 read
 ;   REG1  STATUS     0 busy, 1 complete
 ;   REG2  FRAME      transfer: pre-encoded 8-bit SWD request, LSB first;
@@ -193,7 +193,7 @@ TRANSFER_READ:      CLR   SFR_DATA_EXCH
                     MOVA1F 0X0F
                     JMP   TRANSFER_OK
 
-; ---- fast SWD transfer (~4.36 MHz at 48 MHz PIOC) ---------------------------
+; ---- fast SWD transfer (4.00 MHz at 48 MHz PIOC, 12 cycles/bit) -------------
 TRANSFER_FAST:      MOV   FRAME,A
                     MOVA  SFR_DATA_EXCH
                     CALL  DRIVE8_FAST
@@ -268,6 +268,7 @@ IDLE_CYCLES_FAST:   BC    SFR_PORT_IO,SB_PORT_OUT1
                     MOV   IDLE_COUNT,A
                     MOVA  SFR_DATA_EXCH
 IDLE_LOOP_FAST:     BC    SFR_PORT_IO,SB_PORT_OUT0
+                    NOP
                     NOP
                     NOP
                     NOP
@@ -533,6 +534,7 @@ TURN_LOOP_FAST:     BC    SFR_PORT_IO,SB_PORT_OUT0
                     NOP
                     NOP
                     NOP
+                    NOP
                     BS    SFR_PORT_IO,SB_PORT_OUT0
                     NOP
                     NOP
@@ -542,6 +544,7 @@ TURN_LOOP_FAST:     BC    SFR_PORT_IO,SB_PORT_OUT0
 
 DRIVE_BIT0_FAST:    BP2F  BO_PORT_OUT1,0
                     BC    SFR_PORT_IO,SB_PORT_OUT0
+                    NOP
                     NOP
                     NOP
                     NOP
@@ -564,6 +567,7 @@ SAMPLE_BIT0_FAST:   BC    SFR_PORT_IO,SB_PORT_OUT0
                     NOP
                     NOP
                     NOP
+                    NOP
                     RET
 
 SAMPLE_ACK3_FAST:   BC    SFR_PORT_IO,SB_PORT_OUT0
@@ -573,6 +577,7 @@ SAMPLE_ACK3_FAST:   BC    SFR_PORT_IO,SB_PORT_OUT0
                     NOP
                     BG2F  BI_PORT_IN1,0
                     BS    SFR_PORT_IO,SB_PORT_OUT0
+                    NOP
                     NOP
                     NOP
                     NOP
@@ -588,6 +593,7 @@ SAMPLE_ACK3_FAST:   BC    SFR_PORT_IO,SB_PORT_OUT0
                     NOP
                     NOP
                     NOP
+                    NOP
                     BC    SFR_PORT_IO,SB_PORT_OUT0
                     NOP
                     NOP
@@ -599,10 +605,12 @@ SAMPLE_ACK3_FAST:   BC    SFR_PORT_IO,SB_PORT_OUT0
                     NOP
                     NOP
                     NOP
+                    NOP
                     RET
 
 DRIVE8_FAST:        BP2F  BO_PORT_OUT1,0
                     BC    SFR_PORT_IO,SB_PORT_OUT0
+                    NOP
                     NOP
                     NOP
                     NOP
@@ -618,6 +626,7 @@ DRIVE8_FAST:        BP2F  BO_PORT_OUT1,0
                     NOP
                     NOP
                     NOP
+                    NOP
                     BS    SFR_PORT_IO,SB_PORT_OUT0
                     NOP
                     NOP
@@ -625,6 +634,7 @@ DRIVE8_FAST:        BP2F  BO_PORT_OUT1,0
                     NOP
                     BP2F  BO_PORT_OUT1,2
                     BC    SFR_PORT_IO,SB_PORT_OUT0
+                    NOP
                     NOP
                     NOP
                     NOP
@@ -640,6 +650,7 @@ DRIVE8_FAST:        BP2F  BO_PORT_OUT1,0
                     NOP
                     NOP
                     NOP
+                    NOP
                     BS    SFR_PORT_IO,SB_PORT_OUT0
                     NOP
                     NOP
@@ -647,6 +658,7 @@ DRIVE8_FAST:        BP2F  BO_PORT_OUT1,0
                     NOP
                     BP2F  BO_PORT_OUT1,4
                     BC    SFR_PORT_IO,SB_PORT_OUT0
+                    NOP
                     NOP
                     NOP
                     NOP
@@ -662,6 +674,7 @@ DRIVE8_FAST:        BP2F  BO_PORT_OUT1,0
                     NOP
                     NOP
                     NOP
+                    NOP
                     BS    SFR_PORT_IO,SB_PORT_OUT0
                     NOP
                     NOP
@@ -673,6 +686,7 @@ DRIVE8_FAST:        BP2F  BO_PORT_OUT1,0
                     NOP
                     NOP
                     NOP
+                    NOP
                     BS    SFR_PORT_IO,SB_PORT_OUT0
                     NOP
                     NOP
@@ -680,6 +694,7 @@ DRIVE8_FAST:        BP2F  BO_PORT_OUT1,0
                     NOP
                     BP2F  BO_PORT_OUT1,7
                     BC    SFR_PORT_IO,SB_PORT_OUT0
+                    NOP
                     NOP
                     NOP
                     NOP
@@ -702,6 +717,7 @@ SAMPLE8_FAST:       BC    SFR_PORT_IO,SB_PORT_OUT0
                     NOP
                     NOP
                     NOP
+                    NOP
                     BC    SFR_PORT_IO,SB_PORT_OUT0
                     NOP
                     NOP
@@ -709,6 +725,7 @@ SAMPLE8_FAST:       BC    SFR_PORT_IO,SB_PORT_OUT0
                     NOP
                     BG2F  BI_PORT_IN1,1
                     BS    SFR_PORT_IO,SB_PORT_OUT0
+                    NOP
                     NOP
                     NOP
                     NOP
@@ -724,6 +741,7 @@ SAMPLE8_FAST:       BC    SFR_PORT_IO,SB_PORT_OUT0
                     NOP
                     NOP
                     NOP
+                    NOP
                     BC    SFR_PORT_IO,SB_PORT_OUT0
                     NOP
                     NOP
@@ -731,6 +749,7 @@ SAMPLE8_FAST:       BC    SFR_PORT_IO,SB_PORT_OUT0
                     NOP
                     BG2F  BI_PORT_IN1,3
                     BS    SFR_PORT_IO,SB_PORT_OUT0
+                    NOP
                     NOP
                     NOP
                     NOP
@@ -746,6 +765,7 @@ SAMPLE8_FAST:       BC    SFR_PORT_IO,SB_PORT_OUT0
                     NOP
                     NOP
                     NOP
+                    NOP
                     BC    SFR_PORT_IO,SB_PORT_OUT0
                     NOP
                     NOP
@@ -753,6 +773,7 @@ SAMPLE8_FAST:       BC    SFR_PORT_IO,SB_PORT_OUT0
                     NOP
                     BG2F  BI_PORT_IN1,5
                     BS    SFR_PORT_IO,SB_PORT_OUT0
+                    NOP
                     NOP
                     NOP
                     NOP
@@ -768,6 +789,7 @@ SAMPLE8_FAST:       BC    SFR_PORT_IO,SB_PORT_OUT0
                     NOP
                     NOP
                     NOP
+                    NOP
                     BC    SFR_PORT_IO,SB_PORT_OUT0
                     NOP
                     NOP
@@ -775,6 +797,7 @@ SAMPLE8_FAST:       BC    SFR_PORT_IO,SB_PORT_OUT0
                     NOP
                     BG2F  BI_PORT_IN1,7
                     BS    SFR_PORT_IO,SB_PORT_OUT0
+                    NOP
                     NOP
                     NOP
                     NOP

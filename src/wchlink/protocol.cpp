@@ -40,6 +40,7 @@ constexpr uint8_t kCfgCheckWriteProtect = 0x04;
 constexpr uint8_t kFlagReadProtected = 0x01;
 constexpr uint8_t kFlagReadUnprotected = 0x02;
 constexpr uint8_t kFlagWriteUnprotected = 0x00;
+constexpr uint8_t kFlagWriteProtected = 0x01;
 
 // Reset subcommands (rx[3]) for the 0x0b family.
 constexpr uint8_t kResetSoft = 0x01;
@@ -96,6 +97,7 @@ constexpr size_t kDiagnosticsReplyLen = 43;
 
 // Standard WCH FPEC / ESIG addresses (CH32V103/V20x/V30x/X035/V003/L103/V317).
 constexpr uint32_t kFlashObrAddr = 0x4002201cu;
+constexpr uint32_t kFlashWprAddr = 0x40022020u;
 constexpr uint32_t kFlashObrRdprtBit = 1u << 1;
 constexpr uint32_t kEsigFlacapAddr = 0x1ffff7e0u;
 constexpr uint32_t kEsigUid1Addr = 0x1ffff7e8u;
@@ -118,28 +120,54 @@ struct RamProfile
     uint32_t stackPointer;
     uint32_t writePackSize;
     uint32_t pageSize;
+    bool hasFpec;
+    bool checksumIncludesPagePadding;
 };
 
-RamProfile ramProfileForFamily(uint8_t family)
+bool findRamProfile(uint8_t family, RamProfile& out)
 {
     switch (family)
     {
         case kChipFamilyV003:
         case kChipFamilyCh641:
+            out = {0x20000000u, 0x20000200u, 0x20000610u, 0x200007fcu,
+                   1024u, 64u, true, false};
+            return true;
+
         case kChipFamilyV00x:
-            return {0x20000000u, 0x20000200u, 0x20000610u, 0x200007fcu, 1024u, 64u};
+            // CH32V002/004/005/006/007: 1 KiB chunks, 256-byte flash pages.
+            out = {0x20000000u, 0x20000200u, 0x20000610u, 0x200007fcu,
+                   1024u, 256u, true, false};
+            return true;
 
         case kChipFamilyCh58x:
         case kChipFamilyCh59x:
         case kChipFamilyCh585:
-            return {0x20004000u, 0x20005000u, 0x20006010u, 0x20006400u, 4096u, 256u};
+            // CH5xx BLE parts use their own flash controller (no FPEC at
+            // 0x40022000) and sum the full 256-byte padded page on verify.
+            out = {0x20004000u, 0x20005000u, 0x20006010u, 0x20006400u,
+                   4096u, 256u, false, true};
+            return true;
 
         case kChipFamilyH41x:
-            return {0x20100000u, 0x20101000u, 0x20102010u, 0x20102400u, 4096u, 256u};
+            out = {0x20100000u, 0x20101000u, 0x20102010u, 0x20102400u,
+                   4096u, 256u, true, false};
+            return true;
+
+        case kChipFamilyV10x:
+        case kChipFamilyV20x:
+        case kChipFamilyV30x:
+        case kChipFamilyCh643:
+        case kChipFamilyX03x:
+        case kChipFamilyL103:
+        case kChipFamilyV317:
+        case kChipFamilyV205:
+            out = {0x20000000u, 0x20001000u, 0x20002010u, 0x20002400u,
+                   4096u, 256u, true, false};
+            return true;
 
         default:
-            // CH32V103 / V20x / V30x / X035 / CH643 / L103 / V317 / V205
-            return {0x20000000u, 0x20001000u, 0x20002010u, 0x20002400u, 4096u, 256u};
+            return false;
     }
 }
 
@@ -399,11 +427,13 @@ void Core::init(DutPowerSwitch switchDutOn)
     bulkError_ = false;
     writeAddr_ = 0;
     writeRemaining_ = 0;
+    flashOpBytes_ = 0;
     chunkExpected_ = 0;
     chunkReceived_ = 0;
     chunkSum_ = 0;
     readAddr_ = 0;
     readRemaining_ = 0;
+    savedSeqRegs_ = {0, 0, 0, 0, false};
     wordFill_ = 0;
     for (uint8_t& b : wordBuf_) b = 0;
 }
@@ -412,12 +442,14 @@ void Core::clearBulkState(IDmi& port)
 {
     if (seqActive_)
     {
-        RiscvDebug::endSequentialAccess(port);
+        RiscvDebug::endSequentialAccess(port, &savedSeqRegs_);
         seqActive_ = false;
     }
+    savedSeqRegs_.valid = false;
     bulkMode_ = BulkMode::Idle;
     verifyFlash_ = false;
     bulkError_ = false;
+    flashOpBytes_ = 0;
     chunkExpected_ = 0;
     chunkReceived_ = 0;
     chunkSum_ = 0;
@@ -474,7 +506,12 @@ bool Core::flushPartialWord(IDmi& port, uint32_t baseAddr, bool accumulateSum)
 bool Core::runCurrentFlashChunk(IDmi& port)
 {
     const uint8_t family = chipFamily_ ? chipFamily_ : hintFamily_;
-    const RamProfile profile = ramProfileForFamily(family);
+    RamProfile profile{};
+    if (!findRamProfile(family, profile))
+    {
+        clearBulkState(port);
+        return false;
+    }
 
     flushPartialWord(port, profile.dataAddr, true);
 
@@ -486,7 +523,10 @@ bool Core::runCurrentFlashChunk(IDmi& port)
         profile.pageSize;
     const uint32_t pageWords = bytesPaddedToPage / 4u;
     for (uint32_t w = wordsWritten; w < pageWords && !bulkError_; ++w)
+    {
+        if (profile.checksumIncludesPagePadding) chunkSum_ += 0xffffffffu;
         streamWord(port, profile.dataAddr, 0xffffffffu);
+    }
 
     if (seqActive_)
     {
@@ -542,13 +582,27 @@ size_t Core::processDataPacket(IDmi& port, const uint8_t* rx, size_t rxLength,
     if (rx == nullptr || rxLength == 0) return 0;
 
     const uint8_t family = chipFamily_ ? chipFamily_ : hintFamily_;
-    const RamProfile profile = ramProfileForFamily(family);
+    RamProfile profile{};
+    if (!findRamProfile(family, profile))
+    {
+        if (bulkMode_ == BulkMode::ReceiveFlashOp) bulkError_ = true;
+        if (bulkMode_ == BulkMode::WriteFlash)
+            return writeFastProgramAck(tx, txCapacity, false);
+        return 0;
+    }
 
     if (bulkMode_ == BulkMode::ReceiveFlashOp)
     {
+        const uint32_t maxCodeBytes = profile.dataAddr - profile.codeAddr;
         for (size_t i = 0; i < rxLength; ++i)
         {
+            if (flashOpBytes_ >= maxCodeBytes)
+            {
+                bulkError_ = true;
+                break;
+            }
             wordBuf_[wordFill_++] = rx[i];
+            ++flashOpBytes_;
             if (wordFill_ == 4)
             {
                 const uint32_t word = readU32Le(wordBuf_);
@@ -610,6 +664,7 @@ size_t Core::nextDataReply(IDmi& port, uint8_t* tx, size_t txCapacity)
         uint32_t word = 0;
         if (!RiscvDebug::readSequentialWord(port, word, last))
         {
+            RiscvDebug::endSequentialAccess(port, &savedSeqRegs_);
             seqActive_ = false;
             readRemaining_ = 0;
             bulkMode_ = BulkMode::Idle;
@@ -621,6 +676,7 @@ size_t Core::nextDataReply(IDmi& port, uint8_t* tx, size_t txCapacity)
         readRemaining_ -= 4;
         if (last)
         {
+            RiscvDebug::endSequentialAccess(port, &savedSeqRegs_);
             seqActive_ = false;
             bulkMode_ = BulkMode::Idle;
         }
@@ -679,7 +735,8 @@ Result Core::processPacket(IDmi& port, const uint8_t* rx, size_t rxLength,
 
             const uint8_t op = rx[3];
             const uint8_t family = chipFamily_ ? chipFamily_ : hintFamily_;
-            const RamProfile profile = ramProfileForFamily(family);
+            RamProfile profile{};
+            const bool hasProfile = findRamProfile(family, profile);
 
             switch (op)
             {
@@ -689,14 +746,21 @@ Result Core::processPacket(IDmi& port, const uint8_t* rx, size_t rxLength,
                 case kProgWriteFlashOp:
                     clearBulkState(port);
                     flashOpLoaded_ = false;
+                    if (!hasProfile)
+                        return buildConnectError(tx);
                     bulkMode_ = BulkMode::ReceiveFlashOp;
                     return replyByte(tx, kFamilyProgram, op, Status::Ok);
 
                 case kProgCommitFlashOp:
                 case kProgCommitFlashOpV103:
                 {
-                    if (bulkMode_ != BulkMode::ReceiveFlashOp)
+                    if (bulkMode_ != BulkMode::ReceiveFlashOp || !hasProfile)
                         return replyByte(tx, kFamilyProgram, 0x00, Status::TargetUnavailable);
+
+                    const uint32_t maxCodeBytes = profile.dataAddr - profile.codeAddr;
+                    const uint32_t paddedBytes = (flashOpBytes_ + 3u) & ~3u;
+                    if (flashOpBytes_ == 0 || paddedBytes > maxCodeBytes)
+                        bulkError_ = true;
 
                     flushPartialWord(port, profile.codeAddr, false);
                     if (seqActive_)
@@ -721,6 +785,7 @@ Result Core::processPacket(IDmi& port, const uint8_t* rx, size_t rxLength,
                     }
 
                     bulkError_ = false;
+                    flashOpBytes_ = 0;
                     wordFill_ = 0;
                     if (!ok)
                     {
@@ -737,28 +802,23 @@ Result Core::processPacket(IDmi& port, const uint8_t* rx, size_t rxLength,
                 case kProgWriteFlash:
                 case kProgWriteFlashVerify:
                 {
-                    if (!flashOpLoaded_)
+                    if (!flashOpLoaded_ || !hasProfile || writeRemaining_ == 0 ||
+                        (writeAddr_ & 3u) != 0)
                         return buildConnectError(tx);
 
                     clearBulkState(port);
                     verifyFlash_ = (op == kProgWriteFlashVerify);
-                    if (writeRemaining_ > 0)
-                    {
-                        bulkMode_ = BulkMode::WriteFlash;
-                        chunkExpected_ = writeRemaining_ < profile.writePackSize
-                                             ? writeRemaining_
-                                             : profile.writePackSize;
-                    }
-                    else
-                    {
-                        bulkMode_ = BulkMode::FlashReady;
-                    }
+                    bulkMode_ = BulkMode::WriteFlash;
+                    chunkExpected_ = writeRemaining_ < profile.writePackSize
+                                         ? writeRemaining_
+                                         : profile.writePackSize;
                     return replyByte(tx, kFamilyProgram, op, Status::Ok);
                 }
 
                 case kProgEraseFlash:
                 {
                     clearBulkState(port);
+                    if (!hasProfile) return buildConnectError(tx);
                     bool ok = false;
                     if (flashOpLoaded_)
                     {
@@ -772,7 +832,7 @@ Result Core::processPacket(IDmi& port, const uint8_t* rx, size_t rxLength,
                                                             resultA0) &&
                              resultA0 == 0u;
                     }
-                    else
+                    else if (connected_ && profile.hasFpec)
                     {
                         ok = RiscvDebug::massEraseFpec(port);
                     }
@@ -791,7 +851,7 @@ Result Core::processPacket(IDmi& port, const uint8_t* rx, size_t rxLength,
                     if (readRemaining_ == 0)
                         return replyByte(tx, kFamilyProgram, op, Status::Ok);
                     if ((readAddr_ & 3u) != 0 ||
-                        !RiscvDebug::beginSequentialRead(port, readAddr_))
+                        !RiscvDebug::beginSequentialRead(port, readAddr_, &savedSeqRegs_))
                     {
                         readRemaining_ = 0;
                         return buildConnectError(tx);
@@ -811,25 +871,37 @@ Result Core::processPacket(IDmi& port, const uint8_t* rx, size_t rxLength,
             if (rxLength < 4)
                 return ack(tx, kFamilyConfig, Status::TruncatedCommand);
 
+            const uint8_t family = chipFamily_ ? chipFamily_ : hintFamily_;
+            RamProfile profile{};
+            const bool fpecTarget =
+                connected_ && findRamProfile(family, profile) && profile.hasFpec;
+
             switch (rx[3])
             {
                 case kCfgCheckReadProtect:
                 {
                     uint32_t obr = 0;
-                    const bool isProtected =
-                        connected_ &&
-                        RiscvDebug::readWord(port, kFlashObrAddr, obr) &&
-                        (obr & kFlashObrRdprtBit) != 0;
+                    if (!fpecTarget || !RiscvDebug::readWord(port, kFlashObrAddr, obr))
+                        return buildConnectError(tx);
+                    const bool isProtected = (obr & kFlashObrRdprtBit) != 0;
                     return replyByte(tx, kFamilyConfig,
                                      isProtected ? kFlagReadProtected : kFlagReadUnprotected,
                                      Status::Ok);
                 }
 
                 case kCfgCheckWriteProtect:
-                    return replyByte(tx, kFamilyConfig, kFlagWriteUnprotected, Status::Ok);
+                {
+                    uint32_t wpr = 0xffffffffu;
+                    if (!fpecTarget || !RiscvDebug::readWord(port, kFlashWprAddr, wpr))
+                        return buildConnectError(tx);
+                    const bool isProtected = (wpr != 0xffffffffu);
+                    return replyByte(tx, kFamilyConfig,
+                                     isProtected ? kFlagWriteProtected : kFlagWriteUnprotected,
+                                     Status::Ok);
+                }
 
                 default:
-                    return ack(tx, kFamilyConfig, Status::UnsupportedCommand);
+                    return buildConnectError(tx);
             }
         }
 
@@ -855,6 +927,10 @@ Result Core::processPacket(IDmi& port, const uint8_t* rx, size_t rxLength,
             }
             if (op == kDmiOpWrite)
             {
+                // Resuming or resetting the hart invalidates any target-RAM
+                // flash_op stub because user firmware may overwrite SRAM.
+                if (reg == 0x10u && (data & ((1u << 30) | (1u << 1))) != 0)
+                    flashOpLoaded_ = false;
                 const DmiStatus st = port.writeDmi(reg, data);
                 // Echo the written data back, as a genuine LinkE does.
                 writeDmiReply(tx, reg, data, statusByte(st));
@@ -873,12 +949,15 @@ Result Core::processPacket(IDmi& port, const uint8_t* rx, size_t rxLength,
         {
             // 81 0b 01 <mode>: 0x01 Soft, 0x02 Chip (halt), 0x03 Normal.
             clearBulkState(port);
+            flashOpLoaded_ = false;
             if (connected_ && rxLength >= 4)
             {
+                bool ok = true;
                 if (rx[3] == kResetChip)
-                    RiscvDebug::resetAndHalt(port);
+                    ok = RiscvDebug::resetAndHalt(port);
                 else if (rx[3] == kResetSoft || rx[3] == kResetNormal)
-                    RiscvDebug::resetAndRun(port);
+                    ok = RiscvDebug::resetAndRun(port);
+                if (!ok) return buildConnectError(tx);
             }
             return ack(tx, kFamilyReset, Status::Ok);
         }
@@ -890,17 +969,17 @@ Result Core::processPacket(IDmi& port, const uint8_t* rx, size_t rxLength,
             if (txCapacity < kChipInfoReplyLen)
                 return ack(tx, kFamilyChipInfo, Status::UnsupportedCommand);
 
-            uint32_t flacap = 0xe339e339u;
+            uint32_t flacap = 0;
             uint32_t uid1 = 0;
             uint32_t uid2 = 0;
-            uint32_t uid3 = 0xe339e339u;
-            if (connected_)
-            {
-                RiscvDebug::readWord(port, kEsigFlacapAddr, flacap);
-                RiscvDebug::readWord(port, kEsigUid1Addr, uid1);
-                RiscvDebug::readWord(port, kEsigUid2Addr, uid2);
-                RiscvDebug::readWord(port, kEsigUid3Addr, uid3);
-            }
+            uint32_t uid3 = 0;
+            if (!connected_ ||
+                !RiscvDebug::readWord(port, kEsigFlacapAddr, flacap) ||
+                !RiscvDebug::readWord(port, kEsigUid1Addr, uid1) ||
+                !RiscvDebug::readWord(port, kEsigUid2Addr, uid2) ||
+                !RiscvDebug::readWord(port, kEsigUid3Addr, uid3))
+                return buildConnectError(tx);
+
             writeU32Be(tx + 0, flacap);
             writeU32Be(tx + 4, uid1);
             writeU32Be(tx + 8, uid2);

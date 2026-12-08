@@ -174,9 +174,17 @@ public:
         switch (address)
         {
             case 0x7f: value = chipId; break;
+            case 0x11: value = dmstatus; break;
             case 0x12: value = 0x00212380u; break; // data0 at 0xe0000380
-            case 0x16: value = cmderr << 8; break;
+            case 0x16:
+            {
+                const bool busy = busyPollsRemaining > 0;
+                if (busyPollsRemaining > 0) --busyPollsRemaining;
+                value = (busy ? (1u << 12) : 0u) | (cmderr << 8);
+                break;
+            }
             case 0x04:
+                if (busyPollsRemaining > 0) { cmderr = 1; value = 0; break; }
                 value = data0;
                 if (abstractAuto & 1u) runProgBuf();
                 break;
@@ -191,20 +199,25 @@ public:
         switch (address)
         {
             case 0x04:
+                if (busyPollsRemaining > 0) { cmderr = 1; break; }
                 data0 = value;
                 if (abstractAuto & 1u) runProgBuf();
                 break;
             case 0x05: data1 = value; break;
             case 0x10:
                 dmcontrolWrites.push_back(value);
+                if (value & (1u << 31)) dmstatus = (1u << 9) | (1u << 8);  // halted
+                else if (value & (1u << 30)) dmstatus = (1u << 11) | (1u << 10) | (1u << 17); // running
                 break;
             case 0x16:
                 if (value & (7u << 8)) cmderr = 0;
                 break;
             case 0x17:
+                if (busyPollsRemaining > 0) { cmderr = 1; break; }
                 runCommand(value);
                 break;
             case 0x18:
+                if (busyPollsRemaining > 0) { cmderr = 1; break; }
                 abstractAuto = value;
                 break;
             case 0x20: progbuf[0] = value; break;
@@ -218,6 +231,10 @@ public:
     uint32_t chipId = 0x30700508u; // CH32V307VCT6
     uint32_t nextRamResultA0 = 0;
     uint32_t checksumAddr = 0x20002010u;
+    uint32_t busyDelayPerProgBuf = 0;
+    uint32_t busyPollsRemaining = 0;
+    uint32_t dmstatus = (1u << 9) | (1u << 8); // halted by default
+    uint32_t regs[32] = {};
     std::map<uint32_t, uint32_t> mem;
     std::vector<RamCall> ramCalls;
     std::vector<uint32_t> dmcontrolWrites;
@@ -245,6 +262,7 @@ private:
 
     void runProgBuf()
     {
+        busyPollsRemaining = busyDelayPerProgBuf;
         // Single-word read: c.lw x8,0(x8); c.ebreak
         if (progbuf[0] == 0x90024000u)
         {
@@ -292,7 +310,6 @@ private:
         cmderr = 3;
     }
 
-    uint32_t regs[32] = {};
     uint32_t data0 = 0;
     uint32_t data1 = 0;
     uint32_t abstractAuto = 0;
@@ -630,11 +647,17 @@ int main()
     // ---- wlink CH32V307 fast-flash, verify, ESIG, bulk read & reset -----------
     {
         QingKeFakeDmiPort port;
+        port.busyDelayPerProgBuf = 2; // busy survives multiple DMI polls
+        port.regs[8] = 0xdead0008u;
+        port.regs[9] = 0xdead0009u;
+        port.regs[10] = 0xdead000au;
+        port.regs[11] = 0xdead000bu;
         port.mem[0x1ffff7e0u] = 0xffff0100u; // 256 KB FLACAP
         port.mem[0x1ffff7e8u] = 0xaeb4abcdu; // UID1
         port.mem[0x1ffff7ecu] = 0x16c6bc45u; // UID2
         port.mem[0x1ffff7f0u] = 0xe339e339u; // UID3
         port.mem[0x4002201cu] = 0x00000200u; // OBR: unprotected, split=2
+        port.mem[0x40022020u] = 0xffffffffu; // WPR: unprotected
 
         WchLink::Core core;
         core.init();
@@ -669,6 +692,29 @@ int main()
         const uint8_t getSplit[] = {0x81, 0x0d, 0x01, 0x04};
         r = core.processPacket(port, getSplit, sizeof(getSplit), tx, sizeof(tx));
         assert(r.responseLength == 4 && tx[3] == 0x02);
+
+        // Passive inspection commands must preserve live firmware registers x8..x11.
+        assert(port.regs[8] == 0xdead0008u && port.regs[9] == 0xdead0009u &&
+               port.regs[10] == 0xdead000au && port.regs[11] == 0xdead000bu);
+
+        // Bulk ReadMemory must also preserve x8..x11 while surviving busy polls.
+        port.mem[0x08000000u] = 0x11223344u;
+        port.mem[0x08000004u] = 0xaabbccddu;
+        {
+            const uint8_t setRead[] = {0x81, 0x03, 0x08, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x08};
+            r = core.processPacket(port, setRead, sizeof(setRead), tx, sizeof(tx));
+            assert(r.status == WchLink::Status::Ok);
+            const uint8_t startRead[] = {0x81, 0x02, 0x01, 0x0c};
+            r = core.processPacket(port, startRead, sizeof(startRead), tx, sizeof(tx));
+            assert(r.status == WchLink::Status::Ok && tx[3] == 0x0c);
+            const size_t readLen = core.nextDataReply(port, tx, sizeof(tx));
+            assert(readLen == 8);
+            assert(tx[0] == 0x11 && tx[1] == 0x22 && tx[2] == 0x33 && tx[3] == 0x44);
+            assert(tx[4] == 0xaa && tx[5] == 0xbb && tx[6] == 0xcc && tx[7] == 0xdd);
+            assert(core.nextDataReply(port, tx, sizeof(tx)) == 0);
+            assert(port.regs[8] == 0xdead0008u && port.regs[9] == 0xdead0009u &&
+                   port.regs[10] == 0xdead000au && port.regs[11] == 0xdead000bu);
+        }
 
         // 5. SetWriteMemoryRegion: 0x08000000, len = 4096 + 300 = 4396 bytes
         const uint32_t totalLen = 4096u + 300u;
@@ -807,6 +853,130 @@ int main()
         const uint8_t data[4] = {1, 2, 3, 4};
         const size_t ep2Len = core.processDataPacket(port, data, sizeof(data), tx, sizeof(tx));
         assert(ep2Len == 4 && tx[0] == 0x41 && tx[3] == 0x05);
+    }
+
+    // ---- CH32V00x (256 B pages, 1 KiB chunks): trailing partial page padded ----
+    {
+        QingKeFakeDmiPort port;
+        port.chipId = 0x00600600u; // CH32V006 (family 0x4e = CH32V00x)
+        port.checksumAddr = 0x20000610u;
+        WchLink::Core core;
+        core.init();
+        auto r = core.processPacket(port, F::kConnectReq, sizeof(F::kConnectReq), tx, sizeof(tx));
+        assert(r.status == WchLink::Status::Ok && tx[3] == 0x4e);
+
+        // 1024 + 4 = 1028 bytes: chunk 0 fills DATA_BUF with distinctive pattern,
+        // chunk 1 writes 4 bytes -> bytes [4..255] MUST be padded with 0xFF.
+        const uint8_t setWrite[] = {0x81, 0x01, 0x08, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x04};
+        core.processPacket(port, setWrite, sizeof(setWrite), tx, sizeof(tx));
+        const uint8_t writeOp[] = {0x81, 0x02, 0x01, 0x05};
+        core.processPacket(port, writeOp, sizeof(writeOp), tx, sizeof(tx));
+        const uint8_t dummyBlob[4] = {0x02, 0x90, 0x02, 0x90};
+        core.processDataPacket(port, dummyBlob, sizeof(dummyBlob), tx, sizeof(tx));
+        const uint8_t commitOp[] = {0x81, 0x02, 0x01, 0x07};
+        r = core.processPacket(port, commitOp, sizeof(commitOp), tx, sizeof(tx));
+        assert(r.status == WchLink::Status::Ok && tx[3] == 0x07);
+
+        const uint8_t startWrite[] = {0x81, 0x02, 0x01, 0x04};
+        core.processPacket(port, startWrite, sizeof(startWrite), tx, sizeof(tx));
+
+        uint8_t chunk0[64];
+        memset(chunk0, 0x5a, sizeof(chunk0));
+        for (size_t i = 0; i < 1024 / 64; ++i)
+            core.processDataPacket(port, chunk0, sizeof(chunk0), tx, sizeof(tx));
+        assert(port.mem[0x20000200u + 252u] == 0x5a5a5a5au);
+
+        const uint8_t chunk1[4] = {0x11, 0x22, 0x33, 0x44};
+        const size_t ep2Len = core.processDataPacket(port, chunk1, sizeof(chunk1), tx, sizeof(tx));
+        assert(ep2Len == 4 && tx[3] == 0x04);
+        assert(port.mem[0x20000200u] == 0x44332211u);
+        for (uint32_t off = 4; off < 256; off += 4)
+            assert(port.mem[0x20000200u + off] == 0xffffffffu);
+    }
+
+    // ---- CH583: partial-page verify checksum includes 0xFF padding, no FPEC ----
+    {
+        QingKeFakeDmiPort port;
+        port.chipId = 0x83000000u; // CH583 (family 0x07)
+        port.checksumAddr = 0x20006010u;
+        WchLink::Core core;
+        core.init();
+        auto r = core.processPacket(port, F::kConnectReq, sizeof(F::kConnectReq), tx, sizeof(tx));
+        assert(r.status == WchLink::Status::Ok && tx[3] == 0x07);
+
+        // EraseFlash without flash_op must fail on non-FPEC CH583.
+        const uint8_t eraseCmd[] = {0x81, 0x02, 0x01, 0x01};
+        r = core.processPacket(port, eraseCmd, sizeof(eraseCmd), tx, sizeof(tx));
+        assert(r.status == WchLink::Status::TargetUnavailable);
+
+        // Load flash_op, write 4-byte partial page with verify.
+        const uint8_t setWrite[] = {0x81, 0x01, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04};
+        core.processPacket(port, setWrite, sizeof(setWrite), tx, sizeof(tx));
+        const uint8_t writeOp[] = {0x81, 0x02, 0x01, 0x05};
+        core.processPacket(port, writeOp, sizeof(writeOp), tx, sizeof(tx));
+        const uint8_t dummyBlob[4] = {0x02, 0x90, 0x02, 0x90};
+        core.processDataPacket(port, dummyBlob, sizeof(dummyBlob), tx, sizeof(tx));
+        const uint8_t commitOp[] = {0x81, 0x02, 0x01, 0x07};
+        r = core.processPacket(port, commitOp, sizeof(commitOp), tx, sizeof(tx));
+        assert(r.status == WchLink::Status::Ok && tx[3] == 0x07);
+
+        const uint8_t startVerify[] = {0x81, 0x02, 0x01, 0x04};
+        core.processPacket(port, startVerify, sizeof(startVerify), tx, sizeof(tx));
+        const uint8_t word0[4] = {0x78, 0x56, 0x34, 0x12};
+        const size_t ep2Len = core.processDataPacket(port, word0, sizeof(word0), tx, sizeof(tx));
+        assert(ep2Len == 4 && tx[3] == 0x04);
+        const uint32_t expectedCh583Sum = 0x12345678u + 63u * 0xffffffffu;
+        assert(port.ramCalls.back().checksum == expectedCh583Sum);
+    }
+
+    // ---- flash_op guards: empty commit, overflow, and reset invalidation -------
+    {
+        QingKeFakeDmiPort port;
+        port.chipId = 0x00300500u; // CH32V003 (code window = 512 bytes)
+        WchLink::Core core;
+        core.init();
+        core.processPacket(port, F::kConnectReq, sizeof(F::kConnectReq), tx, sizeof(tx));
+
+        // 1. Empty commit rejected without jumping into RAM.
+        const uint8_t writeOp[] = {0x81, 0x02, 0x01, 0x05};
+        const uint8_t commitOp[] = {0x81, 0x02, 0x01, 0x07};
+        core.processPacket(port, writeOp, sizeof(writeOp), tx, sizeof(tx));
+        auto r = core.processPacket(port, commitOp, sizeof(commitOp), tx, sizeof(tx));
+        assert(r.status == WchLink::Status::TargetUnavailable);
+        assert(port.ramCalls.empty());
+
+        // 2. Oversized flash_op (> 512 B on V003) rejected without jumping.
+        core.processPacket(port, writeOp, sizeof(writeOp), tx, sizeof(tx));
+        uint8_t bigChunk[64] = {};
+        for (int i = 0; i < 9; ++i) // 576 bytes > 512 B
+            core.processDataPacket(port, bigChunk, sizeof(bigChunk), tx, sizeof(tx));
+        r = core.processPacket(port, commitOp, sizeof(commitOp), tx, sizeof(tx));
+        assert(r.status == WchLink::Status::TargetUnavailable);
+        assert(port.ramCalls.empty());
+
+        // 3. Valid commit then Soft Reset invalidates flashOpLoaded_.
+        core.processPacket(port, writeOp, sizeof(writeOp), tx, sizeof(tx));
+        const uint8_t validBlob[4] = {0x02, 0x90, 0x02, 0x90};
+        core.processDataPacket(port, validBlob, sizeof(validBlob), tx, sizeof(tx));
+        r = core.processPacket(port, commitOp, sizeof(commitOp), tx, sizeof(tx));
+        assert(r.status == WchLink::Status::Ok && tx[3] == 0x07);
+
+        const uint8_t softReset[] = {0x81, 0x0b, 0x01, 0x01};
+        r = core.processPacket(port, softReset, sizeof(softReset), tx, sizeof(tx));
+        assert(r.status == WchLink::Status::Ok);
+
+        const uint8_t setWrite[] = {0x81, 0x01, 0x08, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04};
+        core.processPacket(port, setWrite, sizeof(setWrite), tx, sizeof(tx));
+        const uint8_t startWrite[] = {0x81, 0x02, 0x01, 0x02};
+        r = core.processPacket(port, startWrite, sizeof(startWrite), tx, sizeof(tx));
+        assert(r.status == WchLink::Status::TargetUnavailable);
+
+        // 4. FPEC EraseFlash detects WRPRTERR and re-locks FLASH_CTLR.
+        port.mem[0x4002200cu] = 1u << 4; // STATR.WRPRTERR set, BSY=0
+        const uint8_t eraseCmd[] = {0x81, 0x02, 0x01, 0x01};
+        r = core.processPacket(port, eraseCmd, sizeof(eraseCmd), tx, sizeof(tx));
+        assert(r.status == WchLink::Status::TargetUnavailable);
+        assert((port.mem[0x40022010u] & (1u << 7)) != 0); // LOCK restored
     }
 
     // ---- TRANSPORT INVARIANT: every fixture command yields a non-empty reply ---

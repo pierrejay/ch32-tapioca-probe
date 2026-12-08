@@ -13,6 +13,7 @@ constexpr uint8_t IdDisconnect = kCommandDisconnect;
 constexpr uint8_t IdTransferConfigure = 0x04;
 constexpr uint8_t IdTransfer = 0x05;
 constexpr uint8_t IdTransferBlock = 0x06;
+constexpr uint8_t IdTransferAbort = 0x07;
 constexpr uint8_t IdWriteAbort = 0x08;
 constexpr uint8_t IdDelay = 0x09;
 constexpr uint8_t IdResetTarget = 0x0a;
@@ -183,7 +184,7 @@ bool commandComplete(const uint8_t* request, size_t length)
             return length >= 3;
 
         case IdDisconnect:
-        case 0x07: // DAP_TransferAbort
+        case IdTransferAbort:
         case IdResetTarget:
             return true;
 
@@ -1068,6 +1069,11 @@ Result Core::processPacket(ISwd& swd,
                                                 response, responseCapacity);
             return processSwdTransferBlock(swd, request, requestLength,
                                            response, responseCapacity);
+
+        case IdTransferAbort:
+            // Per ARM CMSIS-DAP specification, DAP_TransferAbort produces no
+            // response packet.
+            return {Status::Ok, 0};
 
         case IdWriteAbort:
         {

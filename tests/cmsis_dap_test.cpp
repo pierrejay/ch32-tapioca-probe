@@ -793,6 +793,14 @@ int main()
     }
 
     {
+        // DAP_TransferAbort (0x07) produces no response packet per CMSIS-DAP spec.
+        const uint8_t abortCmd[] = {0x07};
+        const auto result = dap.processPacket(swd, abortCmd, sizeof(abortCmd), tx);
+        assert(result.status == CmsisDap::Status::Ok);
+        assert(result.responseLength == 0);
+    }
+
+    {
         const uint8_t rx[] = {0x05, 0, 1};
         const auto result = dap.processPacket(swd, rx, sizeof(rx), tx);
         assert(result.status == CmsisDap::Status::InvalidPacket);

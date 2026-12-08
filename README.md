@@ -25,7 +25,7 @@ switchable 3V3 output) is also provided with EasyEDA & KiCad source files.
 | ARM | SWD (CMSIS-DAP) | STM32H523, STM32G431 | OpenOCD, probe-rs |
 | ARM | JTAG (CMSIS-DAP) | STM32H523 | OpenOCD, probe-rs |
 | CH32 | RVSWIO (1-wire) | CH32V003, CH32H417 | minichlink, probe-rs |
-| CH32 | RVSWD (2-wire) | CH32X035, CH32V203, CH32V307 | minichlink, probe-rs |
+| CH32 | RVSWD (2-wire) | CH32X035, CH32V203, CH32V307 | minichlink, probe-rs, wlink |
 
 ## Features
 
@@ -70,10 +70,14 @@ PCB routes only the shared SWD pins:
 
 #### Notes
 
-- SWD runs a single fixed ~1 MHz profile (`DAP_SWJ_Clock` is accepted for host
-  compatibility but doesn't change it). The ARM SWD path is validated for
-  correctness, not tuned for speed; its throughput has not been benchmarked
-  against a commercial probe.
+- SWD supports host-configured clocks via `DAP_SWJ_Clock`: a variable PIOC loop
+  from ~31 kHz to ~2.5 MHz (rounded so actual SWCLK never exceeds the request,
+  defaulting to ≤1 MHz) plus an unrolled **4.00 MHz** fast path (12 PIOC cycles
+  per bit, 50% duty cycle) for requests ≥4 MHz. CMSIS-DAP v2 exposes **512-byte**
+  packets with **`PACKET_COUNT = 2`** double-buffered USB bulk pipelining. On
+  STM32G431 at 4 MHz with `probe-rs`, a 128 KiB flash dump takes ~2.7 s and a
+  124 KiB flash+verify takes ~7.7–8.1 s (~6.6–7.0 s net, faster than a default
+  ST-Link V2-1).
 
 - JTAG uses a GPIO engine and accepts host clock requests from 1 kHz to 2 MHz.
   Chain discovery, halt/run, reset and SRAM access were validated on STM32H523
@@ -109,10 +113,16 @@ PCB routes only the shared SWD pins:
 
 ### Product 2: WCH-Link, RVSWIO & RVSWD (USB `1a86:8010`)
 
-A WCH-LinkE-compatible probe for CH32 RISC-V, driven by **stock minichlink** or
-**probe-rs 0.32+** where its target support is available.
+A WCH-LinkE-compatible probe for CH32 RISC-V, driven by **stock minichlink**,
+**`wlink`** (fast-flash and bulk memory read over EP2), or **probe-rs 0.32+**
+where its target support is available.
 
-The probe implements the WCH-Link *direct-DMI* passthrough only: the **host owns the flash algorithm**, the probe just runs the wire transactions. That is simple and enough for most flashing (which is why `minichlink` drives it), but it is not a full WCH-LinkE: tools that rely on the flash-programming logic built into a real probe are untested and likely won't work as-is.
+The probe stores no vendor flash blobs: on the direct-DMI path (`minichlink` /
+`probe-rs`) the host drives DMI directly, while on the `wlink` EP2 path the host
+uploads its own `flash_op` RAM routine on EP2 OUT and the probe streams it to
+target SRAM and runs it over DMI. Fast-flash and bulk read over EP2 have been
+validated on CH32V307 (128 KiB bulk read in 2.5 s vs 7.9 s with `minichlink`;
+41 KiB flash in 4.98 s vs 9.26 s).
 
 probe-rs works through this direct-DMI path and has been exercised on all targets
 listed above. Support still depends on the target definitions and flash algorithms

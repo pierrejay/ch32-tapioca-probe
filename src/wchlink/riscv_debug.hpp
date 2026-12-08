@@ -30,15 +30,27 @@ bool writeRegister(IDmi& port, uint16_t reg, uint32_t value);
 bool readWord(IDmi& port, uint32_t address, uint32_t& value);
 bool writeWord(IDmi& port, uint32_t address, uint32_t value);
 
+struct SavedSeqRegs
+{
+    uint32_t x8;
+    uint32_t x9;
+    uint32_t x10;
+    uint32_t x11;
+    bool valid;
+};
+
 // Contiguous 32-bit target memory streaming via WCH Debug Module DATA0 autoexec
 // and a Program Buffer sequence that auto-increments the address in DATA1.
-bool beginSequentialWrite(IDmi& port, uint32_t address, uint32_t firstValue);
+// Pass a non-null `saved` to preserve x8..x11 across passive inspection reads.
+bool beginSequentialWrite(IDmi& port, uint32_t address, uint32_t firstValue,
+                          SavedSeqRegs* saved = nullptr);
 bool writeSequentialWord(IDmi& port, uint32_t value);
 
-bool beginSequentialRead(IDmi& port, uint32_t address);
+bool beginSequentialRead(IDmi& port, uint32_t address,
+                         SavedSeqRegs* saved = nullptr);
 bool readSequentialWord(IDmi& port, uint32_t& value, bool last);
 
-bool endSequentialAccess(IDmi& port);
+bool endSequentialAccess(IDmi& port, SavedSeqRegs* saved = nullptr);
 
 // Invokes a target-RAM function at entryAddress with standard RISC-V arguments
 // (sp, a0, a1, a2). The target routine must terminate with ebreak and return

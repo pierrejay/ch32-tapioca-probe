@@ -4,6 +4,7 @@
 #include <stdint.h>
 
 #include "dmi_interface.hpp"
+#include "riscv_debug.hpp"
 
 // WCH-Link (minichlink -C linke / wlink / probe-rs) USB command & bulk-data
 // decoder. Protocol documentation and byte-level test fixtures:
@@ -72,6 +73,8 @@ public:
                          size_t txCapacity = kPacketSize);
 
     bool connected() const { return connected_; }
+    bool bulkReadActive() const { return bulkMode_ == BulkMode::ReadMemory; }
+    bool bulkWriteActive() const { return bulkMode_ == BulkMode::WriteFlash; }
 
     // Release any session: USB reset/suspend, or a fresh personality claim.
     void reset(IDmi& port);
@@ -105,12 +108,14 @@ private:
 
     uint32_t writeAddr_;
     uint32_t writeRemaining_;
+    uint32_t flashOpBytes_;
     uint32_t chunkExpected_;
     uint32_t chunkReceived_;
     uint32_t chunkSum_;
 
     uint32_t readAddr_;
     uint32_t readRemaining_;
+    RiscvDebug::SavedSeqRegs savedSeqRegs_;
 
     uint8_t wordBuf_[4];
     uint8_t wordFill_;
