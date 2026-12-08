@@ -74,9 +74,9 @@ private:
     alignas(4) uint8_t ep7In_[kUsbPacketSize];
 #endif
 
-    uint8_t rxSlots_[kPacketCount][kPacketSize];
+    alignas(4) uint8_t rxSlots_[kPacketCount][kPacketSize];
     uint16_t rxLengths_[kPacketCount] = {};
-    uint8_t txSlots_[kPacketCount][kPacketSize];
+    alignas(4) uint8_t txSlots_[kPacketCount][kPacketSize];
     uint16_t txLengths_[kPacketCount] = {};
 
     UartBridge* uart_ = nullptr;

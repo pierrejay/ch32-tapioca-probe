@@ -75,9 +75,9 @@ PCB routes only the shared SWD pins:
   defaulting to ≤1 MHz) plus an unrolled **4.00 MHz** fast path (12 PIOC cycles
   per bit, 50% duty cycle) for requests ≥4 MHz. CMSIS-DAP v2 exposes **512-byte**
   packets with **`PACKET_COUNT = 2`** double-buffered USB bulk pipelining. On
-  STM32G431 at 4 MHz with `probe-rs`, a 128 KiB flash dump takes ~2.7 s and a
-  124 KiB flash+verify takes ~7.7–8.1 s (~6.6–7.0 s net, faster than a default
-  ST-Link V2-1).
+  STM32G431 at 4 MHz, a 128 KiB flash dump takes ~1.7 s (75 KiB/s) with
+  OpenOCD 0.12 or ~2.7 s with `probe-rs`, and a 124 KiB flash+verify takes
+  ~8.4 s (~7.3 s net, faster than a default ST-Link V2-1).
 
 - JTAG uses a GPIO engine and accepts host clock requests from 1 kHz to 2 MHz.
   Chain discovery, halt/run, reset and SRAM access were validated on STM32H523

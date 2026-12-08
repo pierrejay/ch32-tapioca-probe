@@ -514,15 +514,27 @@ Result Core::processSwdTransferBlock(ISwd& swd,
             if (ack != ISwd::AckOk) count = 0;
         }
 
-        while (count--)
+        if (count != 0)
         {
-            uint32_t data = 0;
-            const uint8_t current = (ap && count == 0) ? DpReadBuffer : transferRequest;
-            ack = transferRetry(swd, current, &data);
-            if (ack != ISwd::AckOk) break;
-            write32(response + output, data);
-            output += 4;
-            ++completed;
+            const uint16_t bulkCount = ap ? static_cast<uint16_t>(count - 1u) : count;
+            if (bulkCount != 0)
+            {
+                ack = swd.transferBlockRead(static_cast<uint8_t>(transferRequest & 0x0fu),
+                                            bulkCount, retryCount_,
+                                            response + output, completed);
+                output += static_cast<size_t>(completed) * 4u;
+            }
+            if (ap && ack == ISwd::AckOk)
+            {
+                uint32_t data = 0;
+                ack = transferRetry(swd, DpReadBuffer, &data);
+                if (ack == ISwd::AckOk)
+                {
+                    write32(response + output, data);
+                    output += 4;
+                    ++completed;
+                }
+            }
         }
     }
     else
@@ -532,13 +544,11 @@ Result Core::processSwdTransferBlock(ISwd& swd,
             response[3] = ISwd::AckError;
             return {Status::Ok, 4};
         }
-        while (count--)
+        if (count != 0)
         {
-            uint32_t data = read32(request + input);
-            input += 4;
-            ack = transferRetry(swd, transferRequest, &data);
-            if (ack != ISwd::AckOk) break;
-            ++completed;
+            ack = swd.transferBlockWrite(static_cast<uint8_t>(transferRequest & 0x0fu),
+                                         count, retryCount_,
+                                         request + input, completed);
         }
         if (ack == ISwd::AckOk)
             ack = transferRetry(swd, DpReadBuffer, nullptr);

@@ -30,6 +30,23 @@ namespace
 {
 constexpr uint32_t kAbandonedReplyTimeoutMs = 1000;
 
+void fastCopy(void* dst, const void* src, size_t len)
+{
+    auto* d = static_cast<uint8_t*>(dst);
+    const auto* s = static_cast<const uint8_t*>(src);
+    if (((reinterpret_cast<uintptr_t>(d) | reinterpret_cast<uintptr_t>(s)) & 3u) == 0)
+    {
+        auto* d32 = reinterpret_cast<uint32_t*>(d);
+        const auto* s32 = reinterpret_cast<const uint32_t*>(s);
+        size_t words = len >> 2u;
+        while (words--) *d32++ = *s32++;
+        d = reinterpret_cast<uint8_t*>(d32);
+        s = reinterpret_cast<const uint8_t*>(s32);
+        len &= 3u;
+    }
+    while (len--) *d++ = *s++;
+}
+
 struct __attribute__((packed)) UsbSetupRequest
 {
     uint8_t bRequestType;
@@ -307,7 +324,7 @@ void UsbCmsisDap::queueTxChunkLocked()
         if (remaining != 0)
         {
             chunk = remaining > kUsbPacketSize ? kUsbPacketSize : remaining;
-            memcpy(ep2In_, txSlots_[txReadIdx_] + txOffset_, chunk);
+            fastCopy(ep2In_, txSlots_[txReadIdx_] + txOffset_, chunk);
             txOffset_ = static_cast<uint16_t>(txOffset_ + chunk);
             if (txOffset_ == total)
                 txNeedsZlp_ = (total < kPacketSize) &&
@@ -340,20 +357,34 @@ void UsbCmsisDap::queueTxChunkLocked()
 
 bool UsbCmsisDap::takeNextPacket(uint8_t* destination, size_t& length)
 {
-    bool available = false;
-    ScopedIrqMask usbIrq(USBFS_IRQn);
-    if (rxCount_ != 0 && txCount_ < kPacketCount)
+    uint8_t slotIdx = 0;
+    uint16_t slotLen = 0;
+    uint32_t epoch = 0;
     {
+        ScopedIrqMask usbIrq(USBFS_IRQn);
+        if (rxCount_ == 0 || txCount_ >= kPacketCount) return false;
+        slotIdx = rxReadIdx_;
+        slotLen = rxLengths_[slotIdx];
+        epoch = sessionEpoch_;
+    }
+
+    // Copy up to 512 bytes with USBFS_IRQn enabled so Full-Speed tokens are
+    // never delayed into the next 1 ms USB frame. The IRQ cannot overwrite
+    // rxSlots_[slotIdx] while rxCount_ > 0 unless a reset bumps sessionEpoch_.
+    fastCopy(destination, rxSlots_[slotIdx], slotLen);
+
+    {
+        ScopedIrqMask usbIrq(USBFS_IRQn);
+        if (sessionEpoch_ != epoch || rxCount_ == 0 || rxReadIdx_ != slotIdx)
+            return false;
         const bool wasFull = rxCount_ == kPacketCount;
-        length = rxLengths_[rxReadIdx_];
-        memcpy(destination, rxSlots_[rxReadIdx_], length);
         rxReadIdx_ = static_cast<uint8_t>((rxReadIdx_ + 1u) % kPacketCount);
         --rxCount_;
-        activePacketEpoch_ = sessionEpoch_;
+        activePacketEpoch_ = epoch;
         if (wasFull) armOut();
-        available = true;
     }
-    return available;
+    length = slotLen;
+    return true;
 }
 
 bool UsbCmsisDap::takeSessionReset()
@@ -378,18 +409,31 @@ bool UsbCmsisDap::finish(const uint8_t* response, size_t length)
     if (length > kPacketSize) return false;
     if (length == 0) return true;
 
-    bool accepted = false;
-    ScopedIrqMask usbIrq(USBFS_IRQn);
-    if (activePacketEpoch_ == sessionEpoch_ && txCount_ < kPacketCount)
+    uint8_t slotIdx = 0;
+    uint32_t epoch = 0;
     {
-        memcpy(txSlots_[txWriteIdx_], response, length);
-        txLengths_[txWriteIdx_] = static_cast<uint16_t>(length);
+        ScopedIrqMask usbIrq(USBFS_IRQn);
+        if (activePacketEpoch_ != sessionEpoch_ || txCount_ >= kPacketCount)
+            return false;
+        slotIdx = txWriteIdx_;
+        epoch = sessionEpoch_;
+    }
+
+    // Copy up to 512 bytes outside the IRQ mask; the IRQ never reads this slot
+    // until txCount_ is incremented below.
+    fastCopy(txSlots_[slotIdx], response, length);
+
+    {
+        ScopedIrqMask usbIrq(USBFS_IRQn);
+        if (sessionEpoch_ != epoch || txCount_ >= kPacketCount ||
+            txWriteIdx_ != slotIdx)
+            return false;
+        txLengths_[slotIdx] = static_cast<uint16_t>(length);
         txWriteIdx_ = static_cast<uint8_t>((txWriteIdx_ + 1u) % kPacketCount);
         ++txCount_;
         queueTxChunkLocked();
-        accepted = true;
     }
-    return accepted;
+    return true;
 }
 
 void UsbCmsisDap::handleSetup()
@@ -824,7 +868,7 @@ void UsbCmsisDap::onIrq()
                             if (rxWriteOffset_ + toCopy > kPacketSize)
                                 toCopy = static_cast<uint16_t>(kPacketSize - rxWriteOffset_);
                             if (toCopy != 0)
-                                memcpy(slot + rxWriteOffset_, ep1Out_, toCopy);
+                                fastCopy(slot + rxWriteOffset_, ep1Out_, toCopy);
                             rxWriteOffset_ = static_cast<uint16_t>(rxWriteOffset_ + toCopy);
 
                             const bool complete =

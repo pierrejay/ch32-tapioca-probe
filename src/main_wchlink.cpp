@@ -90,6 +90,8 @@ int main(void)
 
     uint8_t rx[UsbWchLink::kPacketSize];
     uint8_t tx[UsbWchLink::kPacketSize];
+    uint8_t nextReadBuf[UsbWchLink::kPacketSize];
+    size_t nextReadLen = 0;
     uint8_t pendingWriteAck[4] = {};
     bool hasPendingWriteAck = false;
 
@@ -103,6 +105,7 @@ int main(void)
         if (g_usb.takeSessionReset(g_core.bulkWriteActive()))
         {
             hasPendingWriteAck = false;
+            nextReadLen = 0;
             g_core.reset(g_port);
         }
 
@@ -117,6 +120,7 @@ int main(void)
         size_t rxLength = 0;
         if (g_usb.takeNextDataPacket(rx, rxLength))
         {
+            nextReadLen = 0;
             const size_t ep2ReplyLen =
                 g_core.processDataPacket(g_port, rx, rxLength, tx, sizeof(tx));
             ActivityLed::notify();
@@ -140,20 +144,33 @@ int main(void)
             continue;
         }
 
-        if (!hasPendingWriteAck && !g_usb.dataTxBusy())
+        // Overlap bulk-read DMI fetches with the in-flight USB EP2 IN transfer:
+        // submit any prefetched packet immediately once EP2 IN frees up, then
+        // prefetch the next 64-byte slice while USB clocks the current one out.
+        if (!hasPendingWriteAck && nextReadLen > 0 && !g_usb.dataTxBusy())
         {
-            const size_t ep2ReplyLen =
-                g_core.nextDataReply(g_port, tx, sizeof(tx));
-            if (ep2ReplyLen > 0)
+            if (g_usb.sendDataPacket(nextReadBuf, nextReadLen))
             {
-                g_usb.sendDataPacket(tx, ep2ReplyLen);
+                nextReadLen = 0;
                 ActivityLed::notify();
-                continue;
             }
+        }
+        if (!hasPendingWriteAck && nextReadLen == 0 && g_core.bulkReadActive())
+        {
+            nextReadLen =
+                g_core.nextDataReply(g_port, nextReadBuf, sizeof(nextReadBuf));
+            if (nextReadLen > 0 && !g_usb.dataTxBusy() &&
+                g_usb.sendDataPacket(nextReadBuf, nextReadLen))
+            {
+                nextReadLen = 0;
+                ActivityLed::notify();
+            }
+            continue;
         }
 
         if (!g_usb.takeNextPacket(rx, rxLength)) continue;
 
+        nextReadLen = 0;
         const WchLink::Result result =
             g_core.processPacket(g_port, rx, rxLength, tx, sizeof(tx));
         if (!g_core.bulkWriteActive()) hasPendingWriteAck = false;

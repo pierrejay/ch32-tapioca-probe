@@ -610,6 +610,12 @@ size_t Core::processDataPacket(IDmi& port, const uint8_t* rx, size_t rxLength,
                 streamWord(port, profile.codeAddr, word);
             }
         }
+        if (seqActive_ && !bulkError_ && !RiscvDebug::waitAbstract(port))
+        {
+            RiscvDebug::endSequentialAccess(port);
+            seqActive_ = false;
+            bulkError_ = true;
+        }
         return 0;
     }
 
@@ -636,6 +642,12 @@ size_t Core::processDataPacket(IDmi& port, const uint8_t* rx, size_t rxLength,
         {
             const bool ok = runCurrentFlashChunk(port);
             return writeFastProgramAck(tx, txCapacity, ok);
+        }
+        if (seqActive_ && !bulkError_ && !RiscvDebug::waitAbstract(port))
+        {
+            RiscvDebug::endSequentialAccess(port);
+            seqActive_ = false;
+            bulkError_ = true;
         }
         return 0;
     }
@@ -680,6 +692,17 @@ size_t Core::nextDataReply(IDmi& port, uint8_t* tx, size_t txCapacity)
             seqActive_ = false;
             bulkMode_ = BulkMode::Idle;
         }
+    }
+
+    // Verify abstractcs once per 64-byte packet (16 words) before shipping the
+    // slice to the host: catches bus/cmderr promptly without doubling wire DMI.
+    if (seqActive_ && !RiscvDebug::waitAbstract(port))
+    {
+        RiscvDebug::endSequentialAccess(port, &savedSeqRegs_);
+        seqActive_ = false;
+        readRemaining_ = 0;
+        bulkMode_ = BulkMode::Idle;
+        return 0;
     }
 
     return produced;

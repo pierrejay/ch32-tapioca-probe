@@ -244,7 +244,7 @@ bool beginSequentialWrite(IDmi& port, uint32_t address, uint32_t firstValue,
 
 bool writeSequentialWord(IDmi& port, uint32_t value)
 {
-    if (!waitAbstract(port) || !writeDmiRetry(port, kDmData0, value))
+    if (!writeDmiRetry(port, kDmData0, value))
     {
         disableAutoExecSafely(port);
         return false;
@@ -277,13 +277,14 @@ bool beginSequentialRead(IDmi& port, uint32_t address, SavedSeqRegs* saved)
 
 bool readSequentialWord(IDmi& port, uint32_t& value, bool last)
 {
-    if (!waitAbstract(port))
+    if (last)
     {
-        writeDmiRetry(port, kDmAbstractAuto, 0);
-        return false;
+        if (!waitAbstract(port) || !writeDmiRetry(port, kDmAbstractAuto, 0))
+        {
+            writeDmiRetry(port, kDmAbstractAuto, 0);
+            return false;
+        }
     }
-    if (last && !writeDmiRetry(port, kDmAbstractAuto, 0))
-        return false;
     if (!readDmiRetry(port, kDmData0, value))
     {
         disableAutoExecSafely(port);

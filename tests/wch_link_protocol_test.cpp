@@ -184,7 +184,11 @@ public:
                 break;
             }
             case 0x04:
-                if (busyPollsRemaining > 0) { cmderr = 1; value = 0; break; }
+                if (busyPollsRemaining > 0)
+                {
+                    --busyPollsRemaining;
+                    return DmiStatus::Busy;
+                }
                 value = data0;
                 if (abstractAuto & 1u) runProgBuf();
                 break;
@@ -199,7 +203,11 @@ public:
         switch (address)
         {
             case 0x04:
-                if (busyPollsRemaining > 0) { cmderr = 1; break; }
+                if (busyPollsRemaining > 0)
+                {
+                    --busyPollsRemaining;
+                    return DmiStatus::Busy;
+                }
                 data0 = value;
                 if (abstractAuto & 1u) runProgBuf();
                 break;
@@ -233,6 +241,7 @@ public:
     uint32_t checksumAddr = 0x20002010u;
     uint32_t busyDelayPerProgBuf = 0;
     uint32_t busyPollsRemaining = 0;
+    uint32_t faultAddress = 0xffffffffu;
     uint32_t dmstatus = (1u << 9) | (1u << 8); // halted by default
     uint32_t regs[32] = {};
     std::map<uint32_t, uint32_t> mem;
@@ -289,6 +298,7 @@ private:
             progbuf[1] == 0xc1040411u &&
             progbuf[2] == 0x9002c180u)
         {
+            if (data1 == faultAddress) { cmderr = 3; return; }
             data0 = mem[data1];
             data1 += 4u;
             return;
@@ -977,6 +987,34 @@ int main()
         r = core.processPacket(port, eraseCmd, sizeof(eraseCmd), tx, sizeof(tx));
         assert(r.status == WchLink::Status::TargetUnavailable);
         assert((port.mem[0x40022010u] & (1u << 7)) != 0); // LOCK restored
+    }
+
+    // ---- ReadMemory per-64B-packet cmderr detection restores x8..x11 ----------
+    {
+        QingKeFakeDmiPort port;
+        port.regs[8] = 0x11110008u;
+        port.regs[9] = 0x11110009u;
+        port.regs[10] = 0x1111000au;
+        port.regs[11] = 0x1111000bu;
+        // 128 bytes: word 10 faults with cmderr=3 inside the first 64-byte slice.
+        port.faultAddress = 0x08000000u + 40u;
+        WchLink::Core core;
+        core.init();
+        core.processPacket(port, F::kConnectReq, sizeof(F::kConnectReq), tx, sizeof(tx));
+
+        const uint8_t setRead[] = {0x81, 0x03, 0x08, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80};
+        auto r = core.processPacket(port, setRead, sizeof(setRead), tx, sizeof(tx));
+        assert(r.status == WchLink::Status::Ok);
+        const uint8_t startRead[] = {0x81, 0x02, 0x01, 0x0c};
+        r = core.processPacket(port, startRead, sizeof(startRead), tx, sizeof(tx));
+        assert(r.status == WchLink::Status::Ok);
+
+        // Per-64B waitAbstract must detect cmderr before shipping the slice,
+        // stop bulk read, and restore live target registers x8..x11.
+        assert(core.nextDataReply(port, tx, sizeof(tx)) == 0);
+        assert(!core.bulkReadActive());
+        assert(port.regs[8] == 0x11110008u && port.regs[9] == 0x11110009u &&
+               port.regs[10] == 0x1111000au && port.regs[11] == 0x1111000bu);
     }
 
     // ---- TRANSPORT INVARIANT: every fixture command yields a non-empty reply ---
