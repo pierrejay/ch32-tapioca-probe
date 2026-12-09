@@ -9,7 +9,8 @@
 namespace CmsisDap
 {
 
-constexpr size_t kPacketSize = 64;
+constexpr size_t kPacketSize = 512;
+constexpr uint8_t kPacketCount = 2;
 constexpr uint8_t kCommandInfo = 0x00;
 constexpr uint8_t kCommandHostStatus = 0x01;
 constexpr uint8_t kCommandConnect = 0x02;
@@ -34,6 +35,10 @@ struct Result
 // successful DAP_Connect, so enumeration/configuration cannot accidentally
 // wake the SWD engine while another transport owns the probe.
 bool commandRequiresConnection(uint8_t command);
+// Returns true once `request[0..length)` contains all bytes required by the
+// CMSIS-DAP command header, so multi-packet USBFS bulk transfers complete on
+// exact 64-byte boundaries even when a host (such as OpenOCD) omits a ZLP.
+bool commandComplete(const uint8_t* request, size_t length);
 Result disconnectedResponse(uint8_t command,
                             uint8_t* response,
                             size_t responseCapacity = kPacketSize);

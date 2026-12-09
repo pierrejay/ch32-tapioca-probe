@@ -29,15 +29,28 @@ public:
     void requestUartRxDrain();
 #endif
 
-    // Copies the pending OUT command. EP1 OUT stays NAKed until finish().
+    // Copies the pending OUT command unless an EP2 OUT packet is waiting
+    // (guarantees trailing flash_op data drains before CommitFlashOP).
+    // EP1 OUT stays NAKed until finish().
     bool takeNextPacket(uint8_t* destination, size_t& length);
 
     // USB reset or suspend released the session; main must release the target.
-    bool takeSessionReset();
+    // Pass suppressEp2TxTimeout=true during WriteFlash so hosts that do not
+    // read per-chunk EP2 IN ACKs are not reset mid-transfer.
+    bool takeSessionReset(bool suppressEp2TxTimeout = false);
 
     // Sends the reply on EP1 IN, then re-arms EP1 OUT once the IN completes.
     // length must be >= 1 (the decoder guarantees a non-empty reply).
     bool finish(const uint8_t* response, size_t length);
+
+    // Copies the pending EP2 OUT bulk-data packet and immediately re-arms EP2
+    // OUT so the next packet can land via USB DMA while the current one streams
+    // over PIOC.
+    bool takeNextDataPacket(uint8_t* destination, size_t& length);
+
+    // Queues one 1..64 byte packet on EP2 IN (fast-program ACK or memory dump).
+    bool sendDataPacket(const uint8_t* data, size_t length);
+    bool dataTxBusy() const { return ep2TxBusy_; }
 
     void onIrq();
     static void handleIrq() { if (self_) self_->onIrq(); }
@@ -45,6 +58,7 @@ public:
 private:
     void endpointInit();
     void resetEp1(bool resetOutToggle, bool resetInToggle);
+    void resetEp2(bool resetOutToggle, bool resetInToggle);
 #ifdef UART_BRIDGE
     void resetCdcEndpoints(bool resetOutToggle, bool resetInToggle);
     // Called only from USBFS_IRQHandler, which serializes CDC endpoint state.
@@ -65,6 +79,9 @@ private:
     // [64..127] (ch32x035_usb.h endpoint-mode table). TX must be written at +64.
     alignas(4) uint8_t ep1_[kPacketSize * 2];
     static constexpr size_t kEp1TxOffset = kPacketSize;
+    // EP2 bidirectional buffer (same 128-byte single-buffer layout as EP1).
+    alignas(4) uint8_t ep2_[kPacketSize * 2];
+    static constexpr size_t kEp2TxOffset = kPacketSize;
 #ifdef UART_BRIDGE
     alignas(4) uint8_t ep5Notify_[8];
     alignas(4) uint8_t ep6Out_[kPacketSize];
@@ -84,6 +101,12 @@ private:
     volatile bool packetTaken_ = false;
     volatile bool txBusy_ = false;
     volatile uint32_t txStartedMs_ = 0;
+    volatile uint8_t ep2PendingLength_ = 0;
+    volatile bool ep2PacketPending_ = false;
+    volatile bool ep2TxBusy_ = false;
+    volatile uint32_t ep2TxStartedMs_ = 0;
+    volatile uint32_t sessionEpoch_ = 0;
+    uint32_t activeDataEpoch_ = 0;
     volatile bool sessionResetPending_ = false;
 #ifdef UART_BRIDGE
     volatile uint8_t cdcOutPendingLength_ = 0;

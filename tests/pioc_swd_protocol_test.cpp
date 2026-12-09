@@ -34,5 +34,35 @@ int main()
     assert(!PiocSwdProtocol::validAck(3));
     assert(!PiocSwdProtocol::validAck(5));
     assert(!PiocSwdProtocol::validAck(6));
+
+    // Clock divider & fast-path selection invariants: actual SWCLK must never
+    // exceed the requested frequency for any representable speed >= 31.2 kHz.
+    assert(!PiocSwdProtocol::useFastMode(3999999u));
+    assert(PiocSwdProtocol::useFastMode(4000000u));
+    assert(PiocSwdProtocol::useFastMode(10000000u));
+    assert(PiocSwdProtocol::computeHalfDelay(0u) == 6u);
+    assert(PiocSwdProtocol::computeHalfDelay(1000000u) == 6u);
+    assert(PiocSwdProtocol::computeHalfDelay(2000000u) == 2u);
+    assert(PiocSwdProtocol::computeHalfDelay(3000000u) == 1u);
+    assert(PiocSwdProtocol::computeHalfDelay(10000u) == 255u);
+
+    constexpr uint32_t kTestClocks[] = {
+        31200u, 50000u, 100000u, 250000u, 400000u, 500000u,
+        1000000u, 1500000u, 2000000u, 2500000u, 3000000u, 3999999u,
+    };
+    for (uint32_t requested : kTestClocks)
+    {
+        assert(!PiocSwdProtocol::useFastMode(requested));
+        const uint8_t d = PiocSwdProtocol::computeHalfDelay(requested);
+        assert(d >= 1u);
+        const uint32_t readCycles =
+            PiocSwdProtocol::kVariableReadBaseCycles +
+            static_cast<uint32_t>(d) * PiocSwdProtocol::kVariableCyclesPerDelay;
+        const uint32_t writeCycles =
+            PiocSwdProtocol::kVariableWriteBaseCycles +
+            static_cast<uint32_t>(d) * PiocSwdProtocol::kVariableCyclesPerDelay;
+        assert(PiocSwdProtocol::kPiocClockHz / readCycles <= requested);
+        assert(PiocSwdProtocol::kPiocClockHz / writeCycles <= requested);
+    }
     return 0;
 }

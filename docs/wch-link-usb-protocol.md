@@ -12,8 +12,10 @@ The machine-usable request/reply byte arrays live in
 ## Transport (verified)
 
 - Device `1a86:8010`, **interface 0** claimed directly (`pgm-wch-linke.c:158,260`).
-- Bulk **OUT `0x01`** for commands, bulk **IN `0x81`** for replies, `WCHTIMEOUT = 5000` ms
-  (`wch_link_command`, `pgm-wch-linke.c:59,71,81`).
+- Bulk **OUT `0x01`** / **IN `0x81`** for commands and replies (`WCHTIMEOUT = 5000` ms,
+  `wch_link_command`, `pgm-wch-linke.c:59,71,81`).
+- Bulk **OUT `0x02`** / **IN `0x82`** for `wlink` bulk transfers (`flash_op`
+  upload, write chunks, `41 01 01 04`/`05` chunk ACKs, big-endian memory dumps).
 - **Every command triggers an IN read.** `wch_link_command` always issues the
   `0x81` bulk-IN after the OUT, even when the caller passes `reply = NULL`
   (`pgm-wch-linke.c:74–81`). **Design consequence:** the probe must answer *every*
@@ -79,9 +81,8 @@ changing the power-switch state and always sends the mandatory non-empty reply.
   WCH error frame `81 55 01 01` and releases the wire session.
 
 ### `81 0c 02 <family> <speed>` — set target family + interface speed
-`pgm-wch-linke.c:376,411`. `family`=`target_chip_type`, `speed`=`interface_speed`
-(default `01 02` = "normal"/4 MHz at `:411`). Called `reply=NULL` → **[I]**, non-empty
-reply mandatory.
+`pgm-wch-linke.c:376,411`, `wlink` `SetSpeed`. Reply: `82 0c 01 01` (`0x01`
+required by `wlink`). Also hints `family` before connect.
 
 ### `81 08 06 <reg> <d3 d2 d1 d0> <op>` — one DMI operation
 `LEWriteReg32`/`LEReadReg32`, `pgm-wch-linke.c:294–345`. 9-byte request.
@@ -105,8 +106,24 @@ acknowledgement.
 ### `81 0d 01 13` — force reset line low (host fallback)
 `wch_link_multicommands`, `pgm-wch-linke.c:449`. Reply **[I]**, non-empty mandatory.
 
-### Seen in the reset dance (implement as no-op acks first)
-- `81 0b 01 01` (`:462`), `81 0d 01 0f 09` (`:634`) — reply **[I]**, non-empty.
+### `81 0b 01 <mode>` — target reset
+`wlink` `Reset` / `minichlink` (`:462`). `0x01`/`0x03`: reset and run; `0x02`:
+reset and halt. Reply `82 0b 01 00` (no-op when disconnected) or `81 55 01 01`.
+
+### `81 0d 01 04` / `81 11 01 <family>` / `81 06 01 <subcmd>` — chip info & protection (`wlink`)
+- `81 0d 01 04` (`GetChipRomRamSplit`): reply `82 0d 01 <OBR[9:8]>`.
+- `81 11 01 <family>` (`GetChipInfo`): 20 raw big-endian bytes (`FLACAP | UID1..3 | ChipID`), or `81 55 01 01`.
+- `81 06 01 <subcmd>` (`ConfigChip`, FPEC only): `0x01` read-protect (`82 06 01 01`/`02`), `0x04` write-protect (`82 06 01 00`/`01`); others `81 55 01 01`.
+
+### `81 01` / `81 02` / `81 03` — `wlink` EP2 fast-flash & bulk read
+- `81 01 08 <addr:be> <len:be>` / `81 03 08 <addr:be> <len:be>`: set write / read region.
+- `81 02 01 <op>` (`Program`, reply `82 02 01 <op>` or `81 55 01 01`):
+  - `0x06` Prepare · `0x08` End (clears bulk state & loaded `flash_op`).
+  - `0x05` WriteFlashOP: streams host `flash_op` blob from EP2 OUT to target SRAM `codeAddr`.
+  - `0x07`/`0x0b` CommitFlashOP: validates upload and runs `flash_op` unlock (`a0 = 1`).
+  - `0x02`/`0x04` WriteFlash[AndVerify]: streams EP2 OUT chunks (1 KiB on V003/V00x/CH641, 4 KiB elsewhere) to `dataAddr`, runs `flash_op`, emits 4-byte EP2 IN status (`41 01 01 04` OK / `05` error).
+  - `0x01` EraseFlash: `flash_op` mass erase if loaded, else FPEC mass erase.
+  - `0x0c` ReadMemory: streams big-endian 32-bit words over EP2 IN.
 
 ## Tapioca-private transport diagnostics
 

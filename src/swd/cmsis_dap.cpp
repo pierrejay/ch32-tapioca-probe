@@ -13,6 +13,7 @@ constexpr uint8_t IdDisconnect = kCommandDisconnect;
 constexpr uint8_t IdTransferConfigure = 0x04;
 constexpr uint8_t IdTransfer = 0x05;
 constexpr uint8_t IdTransferBlock = 0x06;
+constexpr uint8_t IdTransferAbort = 0x07;
 constexpr uint8_t IdWriteAbort = 0x08;
 constexpr uint8_t IdDelay = 0x09;
 constexpr uint8_t IdResetTarget = 0x0a;
@@ -163,6 +164,117 @@ bool commandRequiresConnection(uint8_t command)
             return true;
         default:
             return command >= 0x80u && command <= 0x9fu;
+    }
+}
+
+bool commandComplete(const uint8_t* request, size_t length)
+{
+    if (!request || length == 0) return false;
+
+    switch (request[0])
+    {
+        case IdInfo:
+        case IdConnect:
+        case IdSwdConfigure:
+        case IdJtagIdCode:
+            return length >= 2;
+
+        case IdHostStatus:
+        case IdDelay:
+            return length >= 3;
+
+        case IdDisconnect:
+        case IdTransferAbort:
+        case IdResetTarget:
+            return true;
+
+        case IdTransferConfigure:
+        case IdWriteAbort:
+            return length >= 6;
+
+        case IdSwjPins:
+            return length >= 7;
+
+        case IdSwjClock:
+            return length >= 5;
+
+        case IdTransfer:
+        {
+            if (length < 3) return false;
+            size_t offset = 3;
+            for (uint8_t index = 0; index < request[2]; ++index)
+            {
+                if (!room(offset, 1, length)) return false;
+                const uint8_t transferRequest = request[offset++];
+                const bool hasPayload =
+                    (transferRequest & TransferMatchValue) != 0 ||
+                    (transferRequest & TransferRead) == 0;
+                if (hasPayload)
+                {
+                    if (!room(offset, 4, length)) return false;
+                    offset += 4;
+                }
+            }
+            return true;
+        }
+
+        case IdTransferBlock:
+        {
+            if (length < 5) return false;
+            const uint16_t count = read16(request + 2);
+            if ((request[4] & TransferRead) != 0) return true;
+            return room(5, static_cast<size_t>(count) * 4u, length);
+        }
+
+        case IdSwjSequence:
+        {
+            if (length < 2) return false;
+            const uint16_t bits = request[1] == 0 ? 256u : request[1];
+            const size_t bytes = (bits + 7u) / 8u;
+            return room(2, bytes, length);
+        }
+
+        case IdSwdSequence:
+        {
+            if (length < 2) return false;
+            size_t offset = 2;
+            for (uint8_t seq = 0; seq < request[1]; ++seq)
+            {
+                if (!room(offset, 1, length)) return false;
+                const uint8_t info = request[offset++];
+                const uint16_t bits = (info & 0x3fu) == 0 ? 64u : (info & 0x3fu);
+                const size_t bytes = (bits + 7u) / 8u;
+                if ((info & 0x80u) == 0)
+                {
+                    if (!room(offset, bytes, length)) return false;
+                    offset += bytes;
+                }
+            }
+            return true;
+        }
+
+        case IdJtagSequence:
+        {
+            if (length < 2) return false;
+            size_t offset = 2;
+            for (uint8_t seq = 0; seq < request[1]; ++seq)
+            {
+                if (!room(offset, 1, length)) return false;
+                const uint8_t info = request[offset++];
+                const uint16_t bits = (info & 0x3fu) == 0 ? 64u : (info & 0x3fu);
+                const size_t bytes = (bits + 7u) / 8u;
+                if (!room(offset, bytes, length)) return false;
+                offset += bytes;
+            }
+            return true;
+        }
+
+        case IdJtagConfigure:
+            if (length < 2) return false;
+            return room(2, request[1], length);
+
+        default:
+            return true;
     }
 }
 
@@ -402,15 +514,27 @@ Result Core::processSwdTransferBlock(ISwd& swd,
             if (ack != ISwd::AckOk) count = 0;
         }
 
-        while (count--)
+        if (count != 0)
         {
-            uint32_t data = 0;
-            const uint8_t current = (ap && count == 0) ? DpReadBuffer : transferRequest;
-            ack = transferRetry(swd, current, &data);
-            if (ack != ISwd::AckOk) break;
-            write32(response + output, data);
-            output += 4;
-            ++completed;
+            const uint16_t bulkCount = ap ? static_cast<uint16_t>(count - 1u) : count;
+            if (bulkCount != 0)
+            {
+                ack = swd.transferBlockRead(static_cast<uint8_t>(transferRequest & 0x0fu),
+                                            bulkCount, retryCount_,
+                                            response + output, completed);
+                output += static_cast<size_t>(completed) * 4u;
+            }
+            if (ap && ack == ISwd::AckOk)
+            {
+                uint32_t data = 0;
+                ack = transferRetry(swd, DpReadBuffer, &data);
+                if (ack == ISwd::AckOk)
+                {
+                    write32(response + output, data);
+                    output += 4;
+                    ++completed;
+                }
+            }
         }
     }
     else
@@ -420,13 +544,11 @@ Result Core::processSwdTransferBlock(ISwd& swd,
             response[3] = ISwd::AckError;
             return {Status::Ok, 4};
         }
-        while (count--)
+        if (count != 0)
         {
-            uint32_t data = read32(request + input);
-            input += 4;
-            ack = transferRetry(swd, transferRequest, &data);
-            if (ack != ISwd::AckOk) break;
-            ++completed;
+            ack = swd.transferBlockWrite(static_cast<uint8_t>(transferRequest & 0x0fu),
+                                         count, retryCount_,
+                                         request + input, completed);
         }
         if (ack == ISwd::AckOk)
             ack = transferRetry(swd, DpReadBuffer, nullptr);
@@ -892,7 +1014,7 @@ Result Core::processPacket(ISwd& swd,
                     return {Status::Ok, 3};
                 case 0xfe:
                     if (responseCapacity < 3) return invalid();
-                    response[1] = 1; response[2] = 1; // one outstanding packet
+                    response[1] = 1; response[2] = kPacketCount;
                     return {Status::Ok, 3};
                 case 0xff:
                     if (responseCapacity < 4) return invalid();
@@ -957,6 +1079,11 @@ Result Core::processPacket(ISwd& swd,
                                                 response, responseCapacity);
             return processSwdTransferBlock(swd, request, requestLength,
                                            response, responseCapacity);
+
+        case IdTransferAbort:
+            // Per ARM CMSIS-DAP specification, DAP_TransferAbort produces no
+            // response packet.
+            return {Status::Ok, 0};
 
         case IdWriteAbort:
         {

@@ -4,16 +4,20 @@
 #include <stdint.h>
 
 #include "ch32_sdk.hpp"
+#include "swd/cmsis_dap.hpp"
 
 class UartBridge;
 
 // Interrupt-driven CH32X035 USBFS transport. Interface 0 carries CMSIS-DAP v2
-// on EP1/EP2. A non-null UART pointer adds CDC ACM interfaces 1/2.
-// SWD/JTAG work always runs in main context while EP1 OUT is NAKed.
+// on EP1/EP2 (64-byte Full-Speed bulk frames reassembled into up to 512-byte
+// logical CMSIS-DAP commands with 2-deep RX/TX pipelining). A non-null UART
+// pointer adds CDC ACM interfaces 1/2.
 class UsbCmsisDap
 {
 public:
-    static constexpr size_t kPacketSize = 64;
+    static constexpr size_t kUsbPacketSize = 64;
+    static constexpr size_t kPacketSize = CmsisDap::kPacketSize;
+    static constexpr uint8_t kPacketCount = CmsisDap::kPacketCount;
 
     void init(UartBridge* uart = nullptr);
     bool configured() const { return configured_; }
@@ -28,14 +32,16 @@ public:
     void requestUartRxDrain();
 #endif
 
-    // EP1 remains NAKed until finish() completes the command.
+    // Pops the next complete logical CMSIS-DAP command when a TX slot is
+    // available for its response. Re-arms EP1 OUT if the RX queue was full.
     bool takeNextPacket(uint8_t* destination, size_t& length);
 
     // Reports a USB/session reset or an abandoned CMSIS-DAP reply.
     bool takeSessionReset();
 
-    // Completes processing. A non-empty response is sent on EP2 IN; otherwise
-    // EP1 OUT is immediately rearmed for the next command packet.
+    // Enqueues a logical CMSIS-DAP response (up to kPacketSize bytes) on EP2
+    // IN as 64-byte USBFS bulk packets (+ trailing ZLP if < kPacketSize and
+    // multiple of 64). A zero-length reply is ignored without stalling EP1.
     bool finish(const uint8_t* response, size_t length);
 
     void onIrq();
@@ -57,15 +63,21 @@ private:
 #endif
     void busReset();
     void armOut();
+    void queueTxChunkLocked();
 
-    alignas(4) uint8_t ep0_[kPacketSize];
-    alignas(4) uint8_t ep1Out_[kPacketSize];
-    alignas(4) uint8_t ep2In_[kPacketSize];
+    alignas(4) uint8_t ep0_[kUsbPacketSize];
+    alignas(4) uint8_t ep1Out_[kUsbPacketSize];
+    alignas(4) uint8_t ep2In_[kUsbPacketSize];
 #ifdef UART_BRIDGE
     alignas(4) uint8_t ep5Notify_[8];
-    alignas(4) uint8_t ep6Out_[kPacketSize];
-    alignas(4) uint8_t ep7In_[kPacketSize];
+    alignas(4) uint8_t ep6Out_[kUsbPacketSize];
+    alignas(4) uint8_t ep7In_[kUsbPacketSize];
 #endif
+
+    alignas(4) uint8_t rxSlots_[kPacketCount][kPacketSize];
+    uint16_t rxLengths_[kPacketCount] = {};
+    alignas(4) uint8_t txSlots_[kPacketCount][kPacketSize];
+    uint16_t txLengths_[kPacketCount] = {};
 
     UartBridge* uart_ = nullptr;
 
@@ -76,11 +88,19 @@ private:
     uint16_t setupValue_ = 0;
     uint16_t setupIndex_ = 0;
 
-    volatile uint8_t pendingLength_ = 0;
-    volatile bool packetPending_ = false;
-    volatile bool packetTaken_ = false;
+    volatile uint8_t rxReadIdx_ = 0;
+    volatile uint8_t rxWriteIdx_ = 0;
+    volatile uint8_t rxCount_ = 0;
+    volatile uint16_t rxWriteOffset_ = 0;
+    volatile uint8_t txReadIdx_ = 0;
+    volatile uint8_t txWriteIdx_ = 0;
+    volatile uint8_t txCount_ = 0;
+    volatile uint16_t txOffset_ = 0;
+    volatile bool txNeedsZlp_ = false;
     volatile bool txBusy_ = false;
     volatile uint32_t txStartedMs_ = 0;
+    volatile uint32_t sessionEpoch_ = 0;
+    uint32_t activePacketEpoch_ = 0;
     volatile bool sessionResetPending_ = false;
 #ifdef UART_BRIDGE
     volatile uint8_t cdcOutPendingLength_ = 0;

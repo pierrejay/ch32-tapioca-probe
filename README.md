@@ -25,7 +25,7 @@ switchable 3V3 output) is also provided with EasyEDA & KiCad source files.
 | ARM | SWD (CMSIS-DAP) | STM32H523, STM32G431 | OpenOCD, probe-rs |
 | ARM | JTAG (CMSIS-DAP) | STM32H523 | OpenOCD, probe-rs |
 | CH32 | RVSWIO (1-wire) | CH32V003, CH32H417 | minichlink, probe-rs |
-| CH32 | RVSWD (2-wire) | CH32X035, CH32V203, CH32V307 | minichlink, probe-rs |
+| CH32 | RVSWD (2-wire) | CH32X035, CH32V203, CH32V307 | minichlink, probe-rs, wlink |
 
 ## Features
 
@@ -70,10 +70,10 @@ PCB routes only the shared SWD pins:
 
 #### Notes
 
-- SWD runs a single fixed ~1 MHz profile (`DAP_SWJ_Clock` is accepted for host
-  compatibility but doesn't change it). The ARM SWD path is validated for
-  correctness, not tuned for speed; its throughput has not been benchmarked
-  against a commercial probe.
+- SWD supports `DAP_SWJ_Clock` (~31 kHz–2.5 MHz variable loop, plus a 4.00 MHz
+  fast path) over 512-byte CMSIS-DAP v2 packets (`PACKET_COUNT = 2`). Validated
+  on STM32G431 at 4 MHz (~86 KiB/s flash read in OpenOCD; 124 KiB flash+verify
+  in ~6.9 s with `probe-rs`).
 
 - JTAG uses a GPIO engine and accepts host clock requests from 1 kHz to 2 MHz.
   Chain discovery, halt/run, reset and SRAM access were validated on STM32H523
@@ -109,10 +109,14 @@ PCB routes only the shared SWD pins:
 
 ### Product 2: WCH-Link, RVSWIO & RVSWD (USB `1a86:8010`)
 
-A WCH-LinkE-compatible probe for CH32 RISC-V, driven by **stock minichlink** or
-**probe-rs 0.32+** where its target support is available.
+A WCH-LinkE-compatible probe for CH32 RISC-V, driven by **stock minichlink**,
+**`wlink`**, or **probe-rs 0.32+** where its target support is available.
 
-The probe implements the WCH-Link *direct-DMI* passthrough only: the **host owns the flash algorithm**, the probe just runs the wire transactions. That is simple and enough for most flashing (which is why `minichlink` drives it), but it is not a full WCH-LinkE: tools that rely on the flash-programming logic built into a real probe are untested and likely won't work as-is.
+The probe stores no vendor flash blobs: `minichlink` and `probe-rs` drive DMI
+directly, while `wlink` uploads its own `flash_op` RAM routine over EP2 for
+fast-flash and bulk memory read. The EP2 path was validated on CH32V307
+(~54 KiB/s bulk read, ~5 s for a 41 KiB flash); other WCH family RAM profiles
+are derived from `wlink` and unit-tested only.
 
 probe-rs works through this direct-DMI path and has been exercised on all targets
 listed above. Support still depends on the target definitions and flash algorithms

@@ -137,12 +137,29 @@ bool Ch32PiocRvswd::runFrame(uint8_t command)
     __asm volatile("" ::: "memory");
     R8_DATA_REG0 = static_cast<uint8_t>(command | CtrlGo);
 
-    const uint32_t startedUs = Time::micros();
-    // Generation boundary: observe GO consumed, then STATUS complete.
-    while ((R8_DATA_REG0 & CtrlGo) != 0 &&
-           (uint32_t)(Time::micros() - startedUs) < EngineTimeoutUs) {}
-    while ((R8_DATA_REG0 & CtrlGo) == 0 && R8_DATA_REG1 == 0 &&
-           (uint32_t)(Time::micros() - startedUs) < EngineTimeoutUs) {}
+    // Sample Time::micros() lazily every 32 spin iterations so nominal frames
+    // avoid TIM2 atomic rollover reads on every poll.
+    uint32_t startedUs = 0;
+    bool timerStarted = false;
+    uint32_t poll = 0;
+    while ((R8_DATA_REG0 & CtrlGo) != 0)
+    {
+        if ((++poll & 31u) == 0)
+        {
+            const uint32_t now = Time::micros();
+            if (!timerStarted) { startedUs = now; timerStarted = true; }
+            else if ((uint32_t)(now - startedUs) >= EngineTimeoutUs) break;
+        }
+    }
+    while ((R8_DATA_REG0 & CtrlGo) == 0 && R8_DATA_REG1 == 0)
+    {
+        if ((++poll & 31u) == 0)
+        {
+            const uint32_t now = Time::micros();
+            if (!timerStarted) { startedUs = now; timerStarted = true; }
+            else if ((uint32_t)(now - startedUs) >= EngineTimeoutUs) break;
+        }
+    }
     if ((R8_DATA_REG0 & CtrlGo) == 0 && R8_DATA_REG1 != 0)
     {
         // Record the frame end; reply on USB without blocking.
@@ -197,7 +214,8 @@ WchLink::DmiStatus Ch32PiocRvswd::writeDmi(uint8_t address, uint32_t value)
     R8_DATA_REG8 = f.bytes[4];
     R8_DATA_REG9 = f.bytes[5];
 
-    const uint32_t startedUs = Time::micros();
+    uint32_t startedUs = 0;
+    bool busyTimerStarted = false;
     while (true)
     {
         ++diagnostics_.wireFrames;
@@ -222,7 +240,9 @@ WchLink::DmiStatus Ch32PiocRvswd::writeDmi(uint8_t address, uint32_t value)
             return status;
         }
         ++diagnostics_.busyReplies;
-        if ((uint32_t)(Time::micros() - startedUs) >= DmiBusyTimeoutUs)
+        const uint32_t now = Time::micros();
+        if (!busyTimerStarted) { startedUs = now; busyTimerStarted = true; }
+        else if ((uint32_t)(now - startedUs) >= DmiBusyTimeoutUs)
         {
             latchError(DmiOperation::Write, address, value, DmiStatus::Busy,
                        rawStatus, targ, 1);
@@ -239,7 +259,8 @@ WchLink::DmiStatus Ch32PiocRvswd::readDmi(uint8_t address, uint32_t& value)
     R8_DATA_REG4 = f.bytes[0];
     R8_DATA_REG5 = f.bytes[1];
 
-    const uint32_t startedUs = Time::micros();
+    uint32_t startedUs = 0;
+    bool busyTimerStarted = false;
     while (true)
     {
         ++diagnostics_.wireFrames;
@@ -266,7 +287,9 @@ WchLink::DmiStatus Ch32PiocRvswd::readDmi(uint8_t address, uint32_t& value)
         if (status == DmiStatus::Busy)
         {
             ++diagnostics_.busyReplies;
-            if ((uint32_t)(Time::micros() - startedUs) >= DmiBusyTimeoutUs)
+            const uint32_t now = Time::micros();
+            if (!busyTimerStarted) { startedUs = now; busyTimerStarted = true; }
+            else if ((uint32_t)(now - startedUs) >= DmiBusyTimeoutUs)
             {
                 latchError(DmiOperation::Read, address, rep.data, DmiStatus::Busy,
                            rep.status, targ, 5, receivedParity, expectedParity);

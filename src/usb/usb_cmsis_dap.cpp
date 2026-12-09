@@ -30,6 +30,23 @@ namespace
 {
 constexpr uint32_t kAbandonedReplyTimeoutMs = 1000;
 
+void fastCopy(void* dst, const void* src, size_t len)
+{
+    auto* d = static_cast<uint8_t*>(dst);
+    const auto* s = static_cast<const uint8_t*>(src);
+    if (((reinterpret_cast<uintptr_t>(d) | reinterpret_cast<uintptr_t>(s)) & 3u) == 0)
+    {
+        auto* d32 = reinterpret_cast<uint32_t*>(d);
+        const auto* s32 = reinterpret_cast<const uint32_t*>(s);
+        size_t words = len >> 2u;
+        while (words--) *d32++ = *s32++;
+        d = reinterpret_cast<uint8_t*>(d32);
+        s = reinterpret_cast<const uint8_t*>(s32);
+        len &= 3u;
+    }
+    while (len--) *d++ = *s++;
+}
+
 struct __attribute__((packed)) UsbSetupRequest
 {
     uint8_t bRequestType;
@@ -143,12 +160,12 @@ bool UsbCmsisDap::queueCdcInFromIrq()
         return false;
 
     // Drain one packet from UART RX directly into the CDC IN DMA buffer.
-    const size_t length = uart_->readRx(ep7In_, kPacketSize);
+    const size_t length = uart_->readRx(ep7In_, kUsbPacketSize);
     if (length == 0 && !cdcInNeedsZlp_) return false;
 
     // A full-size bulk packet does not terminate the host's USB transfer.
     // If no byte follows it, send a ZLP so Linux cdc-acm can complete its URB.
-    cdcInNeedsZlp_ = length == kPacketSize;
+    cdcInNeedsZlp_ = length == kUsbPacketSize;
 
     USBFSD->UEP7_TX_LEN = static_cast<uint16_t>(length);
     USBFSD->UEP7_CTRL_H = (USBFSD->UEP7_CTRL_H & ~USBFS_UEP_T_RES_MASK) |
@@ -184,11 +201,18 @@ void UsbCmsisDap::resetCmsisDapEndpoints(bool resetOutToggle, bool resetInToggle
     USBFSD->UEP2_TX_LEN = 0;
     USBFSD->UEP1_CTRL_H = outToggle | USBFS_UEP_R_RES_ACK;
     USBFSD->UEP2_CTRL_H = inToggle | USBFS_UEP_T_RES_NAK;
-    pendingLength_ = 0;
-    packetPending_ = false;
-    packetTaken_ = false;
+    rxReadIdx_ = 0;
+    rxWriteIdx_ = 0;
+    rxCount_ = 0;
+    rxWriteOffset_ = 0;
+    txReadIdx_ = 0;
+    txWriteIdx_ = 0;
+    txCount_ = 0;
+    txOffset_ = 0;
+    txNeedsZlp_ = false;
     txBusy_ = false;
     txStartedMs_ = 0;
+    ++sessionEpoch_;
 }
 
 void UsbCmsisDap::init(UartBridge* uart)
@@ -287,63 +311,129 @@ void UsbCmsisDap::armOut()
                           USBFS_UEP_R_RES_ACK;
 }
 
+void UsbCmsisDap::queueTxChunkLocked()
+{
+    if (txBusy_) return;
+
+    while (txCount_ != 0)
+    {
+        const uint16_t total = txLengths_[txReadIdx_];
+        const uint16_t remaining = static_cast<uint16_t>(total - txOffset_);
+        uint16_t chunk = 0;
+
+        if (remaining != 0)
+        {
+            chunk = remaining > kUsbPacketSize ? kUsbPacketSize : remaining;
+            fastCopy(ep2In_, txSlots_[txReadIdx_] + txOffset_, chunk);
+            txOffset_ = static_cast<uint16_t>(txOffset_ + chunk);
+            if (txOffset_ == total)
+                txNeedsZlp_ = (total < kPacketSize) &&
+                              ((total % kUsbPacketSize) == 0);
+        }
+        else if (txNeedsZlp_)
+        {
+            chunk = 0;
+            txNeedsZlp_ = false;
+        }
+        else
+        {
+            txReadIdx_ = static_cast<uint8_t>((txReadIdx_ + 1u) % kPacketCount);
+            txOffset_ = 0;
+            --txCount_;
+            continue;
+        }
+
+        USBFSD->UEP2_TX_LEN = chunk;
+#ifdef UART_BRIDGE
+        if (!controlOutStatusPending_)
+#endif
+            USBFSD->UEP2_CTRL_H = (USBFSD->UEP2_CTRL_H & ~USBFS_UEP_T_RES_MASK) |
+                                  USBFS_UEP_T_RES_ACK;
+        txBusy_ = true;
+        txStartedMs_ = Time::millis();
+        return;
+    }
+}
+
 bool UsbCmsisDap::takeNextPacket(uint8_t* destination, size_t& length)
 {
-    bool available = false;
-    ScopedIrqMask usbIrq(USBFS_IRQn);
-    if (packetPending_ && !packetTaken_)
+    uint8_t slotIdx = 0;
+    uint16_t slotLen = 0;
+    uint32_t epoch = 0;
     {
-        length = pendingLength_;
-        memcpy(destination, ep1Out_, length);
-        packetTaken_ = true;
-        available = true;
+        ScopedIrqMask usbIrq(USBFS_IRQn);
+        if (rxCount_ == 0 || txCount_ >= kPacketCount) return false;
+        slotIdx = rxReadIdx_;
+        slotLen = rxLengths_[slotIdx];
+        epoch = sessionEpoch_;
     }
-    return available;
+
+    // Copy up to 512 bytes with USBFS_IRQn enabled so Full-Speed tokens are
+    // never delayed into the next 1 ms USB frame. The IRQ cannot overwrite
+    // rxSlots_[slotIdx] while rxCount_ > 0 unless a reset bumps sessionEpoch_.
+    fastCopy(destination, rxSlots_[slotIdx], slotLen);
+
+    {
+        ScopedIrqMask usbIrq(USBFS_IRQn);
+        if (sessionEpoch_ != epoch || rxCount_ == 0 || rxReadIdx_ != slotIdx)
+            return false;
+        const bool wasFull = rxCount_ == kPacketCount;
+        rxReadIdx_ = static_cast<uint8_t>((rxReadIdx_ + 1u) % kPacketCount);
+        --rxCount_;
+        activePacketEpoch_ = epoch;
+        if (wasFull) armOut();
+    }
+    length = slotLen;
+    return true;
 }
 
 bool UsbCmsisDap::takeSessionReset()
 {
     ScopedIrqMask usbIrq(USBFS_IRQn);
     const uint32_t now = Time::millis();
-    const bool reset = sessionResetPending_ ||
-        (txBusy_ &&
-         (uint32_t)(now - txStartedMs_) >= kAbandonedReplyTimeoutMs);
+    const bool replyTimedOut =
+        txBusy_ &&
+        (uint32_t)(now - txStartedMs_) >= kAbandonedReplyTimeoutMs;
+    const bool reset = sessionResetPending_ || replyTimedOut;
     sessionResetPending_ = false;
-    if (reset) resetCmsisDapEndpoints(false, false);
+    // IRQ-driven resets (BUS_RST, SET_CONFIGURATION, SET_INTERFACE,
+    // CLEAR_FEATURE, SUSPEND) already reset the endpoints once at the event
+    // boundary. Only purge here on an abandoned TX timeout so the first command
+    // of a newly configured session is never dropped.
+    if (replyTimedOut) resetCmsisDapEndpoints(false, false);
     return reset;
 }
 
 bool UsbCmsisDap::finish(const uint8_t* response, size_t length)
 {
     if (length > kPacketSize) return false;
+    if (length == 0) return true;
 
-    bool accepted = false;
-    ScopedIrqMask usbIrq(USBFS_IRQn);
-    if (packetPending_ && packetTaken_ && !txBusy_)
+    uint8_t slotIdx = 0;
+    uint32_t epoch = 0;
     {
-        packetPending_ = false;
-        packetTaken_ = false;
-        pendingLength_ = 0;
-
-        if (length != 0)
-        {
-            memcpy(ep2In_, response, length);
-            USBFSD->UEP2_TX_LEN = (uint16_t)length;
-#ifdef UART_BRIDGE
-            if (!controlOutStatusPending_)
-#endif
-                USBFSD->UEP2_CTRL_H = (USBFSD->UEP2_CTRL_H & ~USBFS_UEP_T_RES_MASK) |
-                                      USBFS_UEP_T_RES_ACK;
-            txBusy_ = true;
-            txStartedMs_ = Time::millis();
-        }
-        else
-        {
-            armOut();
-        }
-        accepted = true;
+        ScopedIrqMask usbIrq(USBFS_IRQn);
+        if (activePacketEpoch_ != sessionEpoch_ || txCount_ >= kPacketCount)
+            return false;
+        slotIdx = txWriteIdx_;
+        epoch = sessionEpoch_;
     }
-    return accepted;
+
+    // Copy up to 512 bytes outside the IRQ mask; the IRQ never reads this slot
+    // until txCount_ is incremented below.
+    fastCopy(txSlots_[slotIdx], response, length);
+
+    {
+        ScopedIrqMask usbIrq(USBFS_IRQn);
+        if (sessionEpoch_ != epoch || txCount_ >= kPacketCount ||
+            txWriteIdx_ != slotIdx)
+            return false;
+        txLengths_[slotIdx] = static_cast<uint16_t>(length);
+        txWriteIdx_ = static_cast<uint8_t>((txWriteIdx_ + 1u) % kPacketCount);
+        ++txCount_;
+        queueTxChunkLocked();
+    }
+    return true;
 }
 
 void UsbCmsisDap::handleSetup()
@@ -730,7 +820,7 @@ void UsbCmsisDap::onIrq()
                                           USBFS_UEP_T_RES_NAK;
                     txBusy_ = false;
                     txStartedMs_ = 0;
-                    armOut();
+                    queueTxChunkLocked();
                 }
 #ifdef UART_BRIDGE
                 else if (uart_ && (status & USBFS_UIS_ENDP_MASK) == UEP7)
@@ -762,9 +852,42 @@ void UsbCmsisDap::onIrq()
                     USBFSD->UEP1_CTRL_H ^= USBFS_UEP_R_TOG;
                     USBFSD->UEP1_CTRL_H = (USBFSD->UEP1_CTRL_H & ~USBFS_UEP_R_RES_MASK) |
                                           USBFS_UEP_R_RES_NAK;
-                    pendingLength_ = (uint8_t)USBFSD->RX_LEN;
-                    packetPending_ = true;
-                    packetTaken_ = false;
+                    const uint16_t usbLen = USBFSD->RX_LEN;
+                    if (rxCount_ < kPacketCount)
+                    {
+                        if (usbLen == 0 && rxWriteOffset_ == 0)
+                        {
+                            // Ignore trailing ZLP after a 64-byte-aligned
+                            // command that already completed via commandComplete().
+                            armOut();
+                        }
+                        else
+                        {
+                            uint8_t* slot = rxSlots_[rxWriteIdx_];
+                            uint16_t toCopy = usbLen;
+                            if (rxWriteOffset_ + toCopy > kPacketSize)
+                                toCopy = static_cast<uint16_t>(kPacketSize - rxWriteOffset_);
+                            if (toCopy != 0)
+                                fastCopy(slot + rxWriteOffset_, ep1Out_, toCopy);
+                            rxWriteOffset_ = static_cast<uint16_t>(rxWriteOffset_ + toCopy);
+
+                            const bool complete =
+                                usbLen < kUsbPacketSize ||
+                                rxWriteOffset_ >= kPacketSize ||
+                                CmsisDap::commandComplete(slot, rxWriteOffset_);
+
+                            if (complete)
+                            {
+                                rxLengths_[rxWriteIdx_] = rxWriteOffset_;
+                                rxWriteIdx_ = static_cast<uint8_t>(
+                                    (rxWriteIdx_ + 1u) % kPacketCount);
+                                rxWriteOffset_ = 0;
+                                ++rxCount_;
+                            }
+
+                            if (rxCount_ < kPacketCount) armOut();
+                        }
+                    }
                 }
 #ifdef UART_BRIDGE
                 else if (uart_ && (status & USBFS_UIS_ENDP_MASK) == UEP6 &&
@@ -799,6 +922,7 @@ void UsbCmsisDap::onIrq()
         if (USBFSD->MIS_ST & USBFS_UMS_SUSPEND)
         {
             sleepStatus_ |= 0x02;
+            resetCmsisDapEndpoints(false, false);
             sessionResetPending_ = true;
 #ifdef UART_BRIDGE
             if (uart_)

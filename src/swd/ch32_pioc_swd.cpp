@@ -19,13 +19,13 @@ constexpr uint8_t CtrlSequence = 0x02;
 constexpr uint8_t CtrlPins = 0x04;
 constexpr uint8_t CtrlIdle = 0x08;
 constexpr uint8_t CtrlDataPhase = 0x10;
+constexpr uint8_t CtrlFast = 0x20;
 constexpr uint8_t CtrlGo = 0x80;
 
-// A complete SWD command is far below 1 ms at the fixed 1 MHz wire clock.
-// Use elapsed time rather than a compiler-dependent instruction-loop budget.
-constexpr uint32_t EngineTimeoutUs = 5000;
-constexpr uint8_t FixedHalfPeriodNops = 16;
-constexpr uint32_t FixedClockHz = 1000000;
+// A complete SWD command is far below 1 ms at >= 100 kHz; keep a 25 ms
+// timeout to cover the slowest clock (~31 kHz) even with 255 idle cycles.
+constexpr uint32_t EngineTimeoutUs = 25000;
+constexpr uint32_t DefaultClockHz = 1000000;
 
 constexpr uint8_t VendorConfigure = 0x80;
 constexpr uint8_t VendorStatistics = 0x81;
@@ -72,6 +72,11 @@ void Ch32PiocSwd::loadEngine()
                         GPIO_CFGLR_OUT_10Mhz_AF_PP);
     memcpy(reinterpret_cast<void*>(PIOC_SRAM_BASE), program, sizeof(program));
 
+    R8_SYS_CFG = RB_MST_RESET;
+    R8_SYS_CFG = RB_MST_IO_EN0 | RB_MST_IO_EN1;
+
+    // Populate mailbox registers AFTER releasing RB_MST_RESET (which clears
+    // PIOC DATA_REGs on CH32X035) and BEFORE enabling RB_MST_CLK_GATE.
     R8_DATA_REG0 = 0;
     R8_DATA_REG1 = 0;
     R8_DATA_REG2 = 0x03;
@@ -81,9 +86,8 @@ void Ch32PiocSwd::loadEngine()
     R8_DATA_REG9 = 0;
     R8_DATA_REG10 = turnaroundCycles_;
     R8_DATA_REG11 = idleCycles_;
+    R8_DATA_REG12 = halfDelay_;
 
-    R8_SYS_CFG = RB_MST_RESET;
-    R8_SYS_CFG = RB_MST_IO_EN0 | RB_MST_IO_EN1;
     R8_SYS_CFG |= RB_MST_CLK_GATE;
     // Give the eMCU time to initialize its pads and enter WAIT_GO.
     Delay_Ms(1);
@@ -104,14 +108,32 @@ bool Ch32PiocSwd::runCommand(uint8_t command)
     __asm volatile("" ::: "memory");
     R8_DATA_REG0 = static_cast<uint8_t>(command | CtrlGo);
 
-    const uint32_t startedUs = Time::micros();
     // First observe GO being consumed. This is an explicit command/response
     // generation boundary and prevents a stale STATUS from satisfying a new
     // transaction even across the CPU/PIOC clock-domain synchronizer.
-    while ((R8_DATA_REG0 & CtrlGo) != 0 &&
-           (uint32_t)(Time::micros() - startedUs) < EngineTimeoutUs) {}
-    while ((R8_DATA_REG0 & CtrlGo) == 0 && R8_DATA_REG1 == 0 &&
-           (uint32_t)(Time::micros() - startedUs) < EngineTimeoutUs) {}
+    // Initialize and sample Time::micros() lazily every 32 spin iterations so
+    // fast (~11.5 us) 4 MHz transfers incur zero TIM2 rollover overhead.
+    uint32_t startedUs = 0;
+    bool timerStarted = false;
+    uint32_t poll = 0;
+    while ((R8_DATA_REG0 & CtrlGo) != 0)
+    {
+        if ((++poll & 31u) == 0)
+        {
+            const uint32_t now = Time::micros();
+            if (!timerStarted) { startedUs = now; timerStarted = true; }
+            else if ((uint32_t)(now - startedUs) >= EngineTimeoutUs) break;
+        }
+    }
+    while ((R8_DATA_REG0 & CtrlGo) == 0 && R8_DATA_REG1 == 0)
+    {
+        if ((++poll & 31u) == 0)
+        {
+            const uint32_t now = Time::micros();
+            if (!timerStarted) { startedUs = now; timerStarted = true; }
+            else if ((uint32_t)(now - startedUs) >= EngineTimeoutUs) break;
+        }
+    }
     if ((R8_DATA_REG0 & CtrlGo) == 0 && R8_DATA_REG1 != 0) return true;
 
     ++statistics_.mailboxTimeouts;
@@ -137,10 +159,10 @@ void Ch32PiocSwd::disconnect()
 
 void Ch32PiocSwd::setClockHz(uint32_t frequencyHz)
 {
-    // Version 1 deliberately exposes one silicon-qualified timing profile.
-    // Keep the CMSIS-DAP request for diagnostics without pretending that the
-    // physical clock changed.
-    requestedClockHz_ = frequencyHz ? frequencyHz : FixedClockHz;
+    requestedClockHz_ = frequencyHz ? frequencyHz : DefaultClockHz;
+    fastMode_ = PiocSwdProtocol::useFastMode(requestedClockHz_);
+    halfDelay_ = PiocSwdProtocol::computeHalfDelay(requestedClockHz_);
+    if (engineLoaded_) R8_DATA_REG12 = halfDelay_;
 }
 
 void Ch32PiocSwd::setTurnaround(uint8_t cycles)
@@ -148,7 +170,7 @@ void Ch32PiocSwd::setTurnaround(uint8_t cycles)
     if (cycles == 0) cycles = 1;
     if (cycles > 4) cycles = 4;
     turnaroundCycles_ = cycles;
-    R8_DATA_REG10 = cycles;
+    if (engineLoaded_) R8_DATA_REG10 = cycles;
 }
 
 uint8_t Ch32PiocSwd::transfer(uint8_t request, uint32_t* data)
@@ -157,8 +179,6 @@ uint8_t Ch32PiocSwd::transfer(uint8_t request, uint32_t* data)
     const bool read = (request & 0x02u) != 0;
 
     R8_DATA_REG2 = PiocSwdProtocol::requestFrame(request);
-    R8_DATA_REG10 = turnaroundCycles_;
-    R8_DATA_REG11 = idleCycles_;
     if (!read)
     {
         const uint32_t value = data ? *data : 0;
@@ -167,6 +187,7 @@ uint8_t Ch32PiocSwd::transfer(uint8_t request, uint32_t* data)
     }
 
     uint8_t command = read ? CtrlRead : 0;
+    if (fastMode_) command |= CtrlFast;
     if (idleCycles_ != 0) command |= CtrlIdle;
     if (dataPhase_) command |= CtrlDataPhase;
     if (!runCommand(command))
@@ -194,6 +215,133 @@ uint8_t Ch32PiocSwd::transfer(uint8_t request, uint32_t* data)
     }
 
     recordAck(ack);
+    return ack;
+}
+
+uint8_t Ch32PiocSwd::transferBlockRead(uint8_t request,
+                                       uint16_t count,
+                                       uint16_t retryCount,
+                                       uint8_t* outputBytes,
+                                       uint16_t& completed)
+{
+    completed = 0;
+    if (count == 0) return AckOk;
+    ensureEngine();
+
+    R8_DATA_REG2 = PiocSwdProtocol::requestFrame(request);
+    uint8_t command = CtrlRead;
+    if (fastMode_) command |= CtrlFast;
+    if (idleCycles_ != 0) command |= CtrlIdle;
+    if (dataPhase_) command |= CtrlDataPhase;
+
+    uint8_t ack = AckOk;
+    uint32_t okCount = 0;
+    while (completed < count)
+    {
+        uint16_t retries = retryCount;
+        while (true)
+        {
+            if (!runCommand(command))
+            {
+                ack = AckError;
+                recordAck(ack);
+                break;
+            }
+            ack = static_cast<uint8_t>(R8_DATA_REG3 & 0x07u);
+            if (ack == AckOk)
+            {
+                const uint32_t value = R32_DATA_REG4_7;
+                if ((R8_DATA_REG9 & 1u) != PiocSwdProtocol::parity32(value))
+                {
+                    ack = AckError;
+                    recordAck(ack);
+                    break;
+                }
+                write32(outputBytes, value);
+                outputBytes += 4;
+                ++completed;
+                ++okCount;
+                break;
+            }
+            if (ack == AckWait)
+            {
+                recordAck(AckWait);
+                if (retries-- != 0) continue;
+                break;
+            }
+            if (!PiocSwdProtocol::validAck(ack)) ack = AckError;
+            recordAck(ack);
+            break;
+        }
+        if (ack != AckOk) break;
+    }
+
+    statistics_.transfers += okCount;
+    statistics_.ok += okCount;
+    return ack;
+}
+
+uint8_t Ch32PiocSwd::transferBlockWrite(uint8_t request,
+                                        uint16_t count,
+                                        uint16_t retryCount,
+                                        const uint8_t* inputBytes,
+                                        uint16_t& completed)
+{
+    completed = 0;
+    if (count == 0) return AckOk;
+    ensureEngine();
+
+    R8_DATA_REG2 = PiocSwdProtocol::requestFrame(request);
+    uint8_t command = 0;
+    if (fastMode_) command |= CtrlFast;
+    if (idleCycles_ != 0) command |= CtrlIdle;
+    if (dataPhase_) command |= CtrlDataPhase;
+
+    uint8_t ack = AckOk;
+    uint32_t okCount = 0;
+    while (completed < count)
+    {
+        const uint32_t value =
+            static_cast<uint32_t>(inputBytes[0]) |
+            (static_cast<uint32_t>(inputBytes[1]) << 8u) |
+            (static_cast<uint32_t>(inputBytes[2]) << 16u) |
+            (static_cast<uint32_t>(inputBytes[3]) << 24u);
+        const uint8_t parity = PiocSwdProtocol::parity32(value);
+
+        uint16_t retries = retryCount;
+        while (true)
+        {
+            R32_DATA_REG4_7 = value;
+            R8_DATA_REG8 = parity;
+            if (!runCommand(command))
+            {
+                ack = AckError;
+                recordAck(ack);
+                break;
+            }
+            ack = static_cast<uint8_t>(R8_DATA_REG3 & 0x07u);
+            if (ack == AckOk)
+            {
+                inputBytes += 4;
+                ++completed;
+                ++okCount;
+                break;
+            }
+            if (ack == AckWait)
+            {
+                recordAck(AckWait);
+                if (retries-- != 0) continue;
+                break;
+            }
+            if (!PiocSwdProtocol::validAck(ack)) ack = AckError;
+            recordAck(ack);
+            break;
+        }
+        if (ack != AckOk) break;
+    }
+
+    statistics_.transfers += okCount;
+    statistics_.ok += okCount;
     return ack;
 }
 
@@ -351,7 +499,7 @@ size_t Ch32PiocSwd::vendorCommand(const uint8_t* request, size_t requestLength,
             write16(response + 2, completed);
             write32(response + 4, data);
             write32(response + 8, statistics_.transfers);
-            response[12] = FixedHalfPeriodNops;
+            response[12] = fastMode_ ? 0 : halfDelay_;
             response[13] = R8_DATA_REG8 & 1u;
             response[14] = 0;
             return 15;

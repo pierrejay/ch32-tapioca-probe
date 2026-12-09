@@ -15,8 +15,22 @@ public:
     void setClockHz(uint32_t frequencyHz) override;
     void setTurnaround(uint8_t cycles) override;
     void setDataPhase(bool enabled) override { dataPhase_ = enabled; }
-    void setIdleCycles(uint8_t cycles) override { idleCycles_ = cycles; }
+    void setIdleCycles(uint8_t cycles) override
+    {
+        idleCycles_ = cycles;
+        if (engineLoaded_) R8_DATA_REG11 = cycles;
+    }
     uint8_t transfer(uint8_t request, uint32_t* data) override;
+    uint8_t transferBlockRead(uint8_t request,
+                              uint16_t count,
+                              uint16_t retryCount,
+                              uint8_t* outputBytes,
+                              uint16_t& completed) override;
+    uint8_t transferBlockWrite(uint8_t request,
+                               uint16_t count,
+                               uint16_t retryCount,
+                               const uint8_t* inputBytes,
+                               uint16_t& completed) override;
     bool writeSequence(uint16_t bitCount, const uint8_t* data) override;
     bool readSequence(uint16_t bitCount, uint8_t* data) override;
     bool writePins(uint8_t value, uint8_t select) override;
@@ -48,6 +62,8 @@ private:
     };
 
     uint32_t requestedClockHz_ = 1000000;
+    uint8_t halfDelay_ = 6;
+    bool fastMode_ = false;
     uint8_t turnaroundCycles_ = 1;
     uint8_t idleCycles_ = 0;
     uint8_t pinState_ = 0x83; // SWCLK, SWDIO and nRESET deasserted.
