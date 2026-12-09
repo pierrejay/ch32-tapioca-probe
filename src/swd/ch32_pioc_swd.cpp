@@ -72,6 +72,11 @@ void Ch32PiocSwd::loadEngine()
                         GPIO_CFGLR_OUT_10Mhz_AF_PP);
     memcpy(reinterpret_cast<void*>(PIOC_SRAM_BASE), program, sizeof(program));
 
+    R8_SYS_CFG = RB_MST_RESET;
+    R8_SYS_CFG = RB_MST_IO_EN0 | RB_MST_IO_EN1;
+
+    // Populate mailbox registers AFTER releasing RB_MST_RESET (which clears
+    // PIOC DATA_REGs on CH32X035) and BEFORE enabling RB_MST_CLK_GATE.
     R8_DATA_REG0 = 0;
     R8_DATA_REG1 = 0;
     R8_DATA_REG2 = 0x03;
@@ -83,8 +88,6 @@ void Ch32PiocSwd::loadEngine()
     R8_DATA_REG11 = idleCycles_;
     R8_DATA_REG12 = halfDelay_;
 
-    R8_SYS_CFG = RB_MST_RESET;
-    R8_SYS_CFG = RB_MST_IO_EN0 | RB_MST_IO_EN1;
     R8_SYS_CFG |= RB_MST_CLK_GATE;
     // Give the eMCU time to initialize its pads and enter WAIT_GO.
     Delay_Ms(1);
